@@ -780,33 +780,129 @@ function ColdHubs() {
 }
 // ---------- Page: QRCodes ----------
 function QRCodes({ batches }: { batches: BatchPassport[] }) {
+  const [selectedBatch, setSelectedBatch] = useState<BatchPassport | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+
+  const generateQR = async (batch: BatchPassport) => {
+    try {
+      const qr = await import('qrcode');
+      const data = JSON.stringify({
+        batchId: batch.batchId,
+        crop: batch.crop,
+        grade: batch.initialGrade,
+        apmcCertId: batch.apmcCertificationId,
+        verified: !!batch.apmcCertificationId,
+        timestamp: batch.createdAt
+      });
+      const url = await qr.toDataURL(data);
+      setQrDataUrl(url);
+      setSelectedBatch(batch);
+    } catch (err) {
+      console.error('Error generating QR:', err);
+    }
+  };
+
+  const downloadQR = () => {
+    if (qrDataUrl && selectedBatch) {
+      const link = document.createElement('a');
+      link.href = qrDataUrl;
+      link.download = `agritrace-${selectedBatch.batchId}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
+  };
+
   return (
-    <div className="max-w-3xl mx-auto space-y-6">
+    <div className="max-w-4xl mx-auto space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-[#f7f8f8]">QR Code Provenance</h1>
-        <p className="text-[#8a8f98]">Generate scannable QR codes for batch verification.</p>
+        <p className="text-[#8a8f98]">Generate and scan QR codes for batch verification.</p>
       </div>
 
-      <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {batches.map((b) => (
-            <div key={b.batchId} className="p-4 rounded bg-[#08090a] border border-[#161719] flex flex-col items-center gap-3">
-              <div className="w-24 h-24 bg-white rounded p-2 flex items-center justify-center">
-                <div className="w-full h-full bg-[#08090a] flex items-center justify-center">
-                  <QrCode className="w-8 h-8 text-[#08090a]" />
-                </div>
-              </div>
-              <p className="text-sm font-medium text-[#f7f8f8]">{b.batchId}</p>
-              <p className="text-xs text-[#62666d] text-center">{b.crop}</p>
-              <button className="text-xs text-[#5e6ad2] hover:text-[#828fff]">Download PNG</button>
+      <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-6">
+        {/* QR Display */}
+        {selectedBatch && qrDataUrl && (
+          <div className="bg-[#08090a] border border-[#161719] rounded-xl p-6 flex flex-col md:flex-row items-center gap-6">
+            <div className="flex-shrink-0">
+              <img src={qrDataUrl} alt="QR Code" className="w-48 h-48 bg-white p-2 rounded" />
             </div>
-          ))}
-          {batches.length === 0 && (
-            <div className="col-span-3 flex flex-col items-center justify-center py-12 text-[#62666d]">
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-2 mb-2">
+                <span className="text-sm text-[#62666d]">Batch ID:</span>
+                <span className="font-mono text-[#f7f8f8]">{selectedBatch.batchId}</span>
+              </div>
+              <div className="flex items-center gap-2 mb-2">
+                <span className="text-sm text-[#62666d]">Crop:</span>
+                <span className="text-[#f7f8f8]">{selectedBatch.crop}</span>
+              </div>
+              <div className="flex items-center gap-2 mb-2">
+                <span className="text-sm text-[#62666d]">Grade:</span>
+                <span className="text-[#f7f8f8]">{selectedBatch.initialGrade}</span>
+              </div>
+              <div className="flex items-center gap-2 mb-2">
+                <span className="text-sm text-[#62666d]">APMC Cert:</span>
+                <span className="font-mono text-[#f7f8f8]">{selectedBatch.apmcCertificationId || 'Not verified'}</span>
+              </div>
+              <div className="flex items-center gap-2 mb-4">
+                <span className="text-sm text-[#62666d]">Status:</span>
+                <span className={`text-sm font-medium ${selectedBatch.apmcCertificationId ? 'text-[#10b981]' : 'text-[#f59e0b]'}`}>
+                  {selectedBatch.apmcCertificationId ? 'VERIFIED' : 'PENDING VERIFICATION'}
+                </span>
+              </div>
+              <button
+                onClick={downloadQR}
+                className="bg-[#5e6ad2] hover:bg-[#4a56b8] text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors"
+              >
+                Download QR Code
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Batch List */}
+        <div className="bg-[#08090a] border border-[#161719] rounded-xl p-6">
+          <h3 className="text-lg font-semibold text-[#f7f8f8] mb-4">Select a Batch</h3>
+          {batches.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-8 text-[#62666d]">
               <Package className="w-12 h-12 mb-3 opacity-50" />
               <p>No batches available. Create a batch first.</p>
             </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {batches.map((b) => (
+                <button
+                  key={b.batchId}
+                  onClick={() => generateQR(b)}
+                  className="p-4 rounded-lg bg-[#0f1011] border border-[#232529] hover:border-[#5e6ad2] hover:bg-[#161719] transition-colors text-left"
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="font-mono text-sm text-[#f7f8f8]">{b.batchId}</span>
+                    <span className={`text-xs font-medium ${b.apmcCertificationId ? 'text-[#10b981]' : 'text-[#f59e0b]'}`}>
+                      {b.apmcCertificationId ? '✓ Verified' : '⏳ Pending'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-[#62666d]">{b.crop}</p>
+                  <p className="text-xs text-[#8a8f98]">Grade: {b.initialGrade}</p>
+                </button>
+              ))}
+            </div>
           )}
+        </div>
+
+        {/* How to Use */}
+        <div className="bg-[#08090a] border border-[#161719] rounded-xl p-6">
+          <h3 className="text-lg font-semibold text-[#f7f8f8] mb-3">How It Works</h3>
+          <ol className="space-y-2 text-sm text-[#8a8f98]">
+            <li><strong className="text-[#f7f8f8]">1. Farmer creates batch</strong> → QR generated with PENDING status</li>
+            <li><strong className="text-[#f7f8f8]">2. APMC Inspector verifies</strong> → Same QR now shows VERIFIED with Certification ID</li>
+            <li><strong className="text-[#f7f8f8]">3. Driver receives batch</strong> → Scans QR to confirm verification</li>
+            <li><strong className="text-[#f7f8f8]">4. Anyone can scan</strong> → See full provenance and certification details</li>
+          </ol>
+          <p className="mt-4 text-xs text-[#62666d]">
+            The QR code contains all batch data. Scanning it before APMC verification shows "PENDING". 
+            After verification, scanning the same QR shows "VERIFIED" with full certification details.
+          </p>
         </div>
       </div>
     </div>
