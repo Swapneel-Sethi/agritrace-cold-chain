@@ -195,15 +195,13 @@ function Dashboard() {
 function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassport) => void }) {
   const [loading, setLoading] = useState(false);
   const [form, setForm] = useState({
-    batchId: '',
-    crop: 'Tomatoes',
+    crop: '',
     variety: '',
     weightKg: '',
     initialGrade: 'Grade A' as const,
     farmerName: '',
     farmLocationName: '',
-    farmLat: '',
-    farmLon: '',
+    farmerPhone: '',
   });
   const [createdPassport, setCreatedPassport] = useState<BatchPassport | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -213,15 +211,34 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
     setError(null);
     setLoading(true);
     try {
+      const batchId = `BATCH-${Date.now()}`;
+      
+      let farmCoords: [number, number] = [0, 0];
+      
+      const farmLocationLower = form.farmLocationName.toLowerCase();
+      if (farmLocationLower.includes('nashik')) {
+        farmCoords = [19.9975, 73.7898];
+      } else if (farmLocationLower.includes('surat')) {
+        farmCoords = [21.1702, 72.8311];
+      } else if (farmLocationLower.includes('vadodara') || farmLocationLower.includes('baroda')) {
+        farmCoords = [22.3072, 73.1812];
+      } else if (farmLocationLower.includes('udaipur')) {
+        farmCoords = [24.5854, 73.7125];
+      } else if (farmLocationLower.includes('jaipur')) {
+        farmCoords = [26.9124, 75.7873];
+      } else if (farmLocationLower.includes('delhi')) {
+        farmCoords = [28.7041, 77.1025];
+      }
+
       const passport = await createGenesisBatch({
-        batchId: form.batchId,
+        batchId,
         crop: form.crop,
         variety: form.variety,
         weightKg: parseFloat(form.weightKg),
         initialGrade: form.initialGrade,
         farmerName: form.farmerName,
         farmLocationName: form.farmLocationName,
-        farmCoords: [parseFloat(form.farmLat), parseFloat(form.farmLon)],
+        farmCoords,
       });
       setCreatedPassport(passport);
       onBatchCreated(passport);
@@ -274,29 +291,15 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
         )}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <label className="text-xs font-medium text-[#8a8f98] uppercase">Batch ID</label>
-            <input
-              name="batchId"
-              value={form.batchId}
-              onChange={(e) => setForm({ ...form, batchId: e.target.value })}
-              placeholder="e.g. BATCH-2024-001"
-              className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
-            />
-          </div>
-          <div className="space-y-2">
             <label className="text-xs font-medium text-[#8a8f98] uppercase">Crop</label>
-            <select
+            <input
               name="crop"
               value={form.crop}
-              onChange={(e) => setForm({ ...form, crop: e.target.value as any })}
+              onChange={(e) => setForm({ ...form, crop: e.target.value })}
+              placeholder="Enter crop name"
+              required
               className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
-            >
-              {Object.keys(CROP_PROFILES).map((crop) => (
-                <option key={crop} value={crop}>
-                  {crop}
-                </option>
-              ))}
-            </select>
+            />
           </div>
           <div className="space-y-2">
             <label className="text-xs font-medium text-[#8a8f98] uppercase">Variety</label>
@@ -304,7 +307,7 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
               name="variety"
               value={form.variety}
               onChange={(e) => setForm({ ...form, variety: e.target.value })}
-              placeholder="e.g. Alphonso"
+              placeholder="Enter variety"
               className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
             />
           </div>
@@ -315,12 +318,11 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
               type="number"
               value={form.weightKg}
               onChange={(e) => setForm({ ...form, weightKg: e.target.value })}
-              placeholder="e.g. 500"
+              placeholder="Enter weight in kg"
+              required
               className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
             />
           </div>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2">
             <label className="text-xs font-medium text-[#8a8f98] uppercase">Initial Grade</label>
             <select
@@ -334,61 +336,49 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
               <option value="Grade C">Grade C</option>
             </select>
           </div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2">
             <label className="text-xs font-medium text-[#8a8f98] uppercase">Farmer Name</label>
             <input
               name="farmerName"
               value={form.farmerName}
               onChange={(e) => setForm({ ...form, farmerName: e.target.value })}
-              placeholder="e.g. Rajesh Patil"
+              placeholder="Enter farmer name"
+              required
+              className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
+            />
+          </div>
+          <div className="space-y-2">
+            <label className="text-xs font-medium text-[#8a8f98] uppercase">Farmer Phone</label>
+            <input
+              name="farmerPhone"
+              value={form.farmerPhone}
+              onChange={(e) => setForm({ ...form, farmerPhone: e.target.value })}
+              placeholder="Enter phone number"
               className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
             />
           </div>
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-[#8a8f98] uppercase">Farm Location</label>
-            <input
-              name="farmLocationName"
-              value={form.farmLocationName}
-              onChange={(e) => setForm({ ...form, farmLocationName: e.target.value })}
-              placeholder="e.g. Nashik, Maharashtra"
-              className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
-            />
-          </div>
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-[#8a8f98] uppercase">Latitude</label>
-            <input
-              name="farmLat"
-              type="number"
-              step="any"
-              value={form.farmLat}
-              onChange={(e) => setForm({ ...form, farmLat: e.target.value })}
-              placeholder="e.g. 19.9975"
-              className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
-            />
-          </div>
-        </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="space-y-2">
-            <label className="text-xs font-medium text-[#8a8f98] uppercase">Longitude</label>
-            <input
-              name="farmLon"
-              type="number"
-              step="any"
-              value={form.farmLon}
-              onChange={(e) => setForm({ ...form, farmLon: e.target.value })}
-              placeholder="e.g. 73.7898"
-              className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
-            />
-          </div>
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Farm Location</label>
+          <input
+            name="farmLocationName"
+            value={form.farmLocationName}
+            onChange={(e) => setForm({ ...form, farmLocationName: e.target.value })}
+            placeholder="Enter city, state (e.g., Nashik, Maharashtra)"
+            required
+            className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
+          />
+          <p className="text-xs text-[#62666d]">Coordinates will be auto-filled based on location</p>
         </div>
         <button
           type="submit"
           disabled={loading}
           className="w-full bg-[#5e6ad2] hover:bg-[#4a56b8] disabled:bg-[#2e3035] text-white font-medium py-3 rounded-lg transition-colors flex items-center justify-center gap-2"
         >
-          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Package className="w-4 h-4" />}<span>Create Genesis Block</span>
+          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Package className="w-4 h-4" />}
+          <span>Create Batch</span>
         </button>
       </form>
     </div>
