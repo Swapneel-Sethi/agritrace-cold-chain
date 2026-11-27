@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import {
   LayoutDashboard,
   Package,
@@ -796,8 +796,17 @@ function QRCodes({ batches }: { batches: BatchPassport[] }) {
 export default function App() {
   const [collapsed, setCollapsed] = useState(false);
   const [batches, setBatches] = useState<BatchPassport[]>([]);
+  const [currentPath, setCurrentPath] = useState(() => 
+    typeof window !== 'undefined' ? window.location.hash : '#dashboard'
+  );
 
-  const currentPath = typeof window !== 'undefined' ? window.location.hash : '#dashboard';
+  useEffect(() => {
+    const handleHashChange = () => {
+      setCurrentPath(window.location.hash);
+    };
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, []);
 
   const handleBatchCreated = (passport: BatchPassport) => {
     setBatches((prev) => [passport, ...prev]);
