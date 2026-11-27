@@ -31,7 +31,7 @@ export async function sha256(message: string): Promise<string> {
 export interface ProvenanceBlock {
   index: number;
   timestamp: string;
-  stage: 'FARM_HARVEST' | 'DRIVER_HANDOFF' | 'TRANSIT_TELEMETRY' | 'EMERGENCY_RESCUE' | 'MANDI_DELIVERY' | 'RETAIL_SHELF';
+  stage: 'FARM_HARVEST' | 'APMC_INSPECTION' | 'DRIVER_HANDOFF' | 'TRANSIT_TELEMETRY' | 'EMERGENCY_RESCUE' | 'MANDI_DELIVERY' | 'RETAIL_SHELF';
   actor: string;
   location: {
     name: string;
@@ -54,6 +54,7 @@ export interface BatchPassport {
   farmerName: string;
   farmerPhone: string;
   farmCoordinates: [number, number];
+  apmcCertificationId?: string;
   createdAt: string;
   blocks: ProvenanceBlock[];
 }
@@ -70,6 +71,7 @@ export async function createGenesisBatch(params: {
   farmerName: string;
   farmLocationName: string;
   farmCoords: [number, number];
+  apmcCertificationId?: string;
 }): Promise<BatchPassport> {
   const timestamp = new Date().toISOString();
   const payload = {
@@ -79,6 +81,7 @@ export async function createGenesisBatch(params: {
     initialGrade: params.initialGrade,
     farmerName: params.farmerName,
     farmCoords: params.farmCoords,
+    apmcCertificationId: params.apmcCertificationId || null,
     standard: "SIH25045-APMC-CERTIFIED"
   };
 
@@ -111,6 +114,7 @@ export async function createGenesisBatch(params: {
     farmerName: params.farmerName,
     farmerPhone: "+91-98220-41829",
     farmCoordinates: params.farmCoords,
+    apmcCertificationId: params.apmcCertificationId,
     createdAt: timestamp,
     blocks: [genesisBlock]
   };

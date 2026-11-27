@@ -202,6 +202,8 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
     farmerName: '',
     farmLocationName: '',
     farmerPhone: '',
+    apmcInspectorName: '',
+    apmcCertificationId: '',
   });
   const [createdPassport, setCreatedPassport] = useState<BatchPassport | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -239,6 +241,7 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
         farmerName: form.farmerName,
         farmLocationName: form.farmLocationName,
         farmCoords,
+        apmcCertificationId: form.apmcCertificationId || undefined,
       });
       setCreatedPassport(passport);
       onBatchCreated(passport);
@@ -276,6 +279,10 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
               <p className="text-[#f7f8f8]">{createdPassport.crop}</p>
             </div>
             <div>
+              <p className="text-xs text-[#62666d] uppercase">APMC Cert ID</p>
+              <p className="font-mono text-[#f7f8f8]">{createdPassport.apmcCertificationId || 'Not provided'}</p>
+            </div>
+            <div className="md:col-span-2">
               <p className="text-xs text-[#62666d] uppercase">Genesis Block Hash</p>
               <p className="font-mono text-xs text-[#f7f8f8] truncate">{createdPassport.blocks[0].hash}</p>
             </div>
@@ -356,6 +363,30 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
               value={form.farmerPhone}
               onChange={(e) => setForm({ ...form, farmerPhone: e.target.value })}
               placeholder="Enter phone number"
+              className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
+            />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="space-y-2">
+            <label className="text-xs font-medium text-[#8a8f98] uppercase">APMC Inspector Name</label>
+            <input
+              name="apmcInspectorName"
+              value={form.apmcInspectorName}
+              onChange={(e) => setForm({ ...form, apmcInspectorName: e.target.value })}
+              placeholder="Enter APMC inspector name"
+              required
+              className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
+            />
+          </div>
+          <div className="space-y-2">
+            <label className="text-xs font-medium text-[#8a8f98] uppercase">APMC Certification ID</label>
+            <input
+              name="apmcCertificationId"
+              value={form.apmcCertificationId}
+              onChange={(e) => setForm({ ...form, apmcCertificationId: e.target.value })}
+              placeholder="e.g., APMC-MH-2024-12345"
+              required
               className="w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]"
             />
           </div>
