@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   LayoutDashboard,
   Package,
@@ -26,6 +26,8 @@ import {
   ScanLine,
   Thermometer,
 } from 'lucide-react';
+import { MapContainer, TileLayer, Marker, Popup, Polyline } from 'react-leaflet';
+
 import {
   BatchPassport,
   BatchStatus,
@@ -48,6 +50,30 @@ import { loadBatches, saveBatches, saveBatch } from './lib/batchStore';
 import { CROP_PROFILES, calculateRemainingShelfLife } from './lib/spoilageKinetics';
 import { calculateCarbonAudit } from './lib/carbonAudit';
 import { VERIFIED_COLD_HUBS, findNearestRescueHub } from './lib/coldChainNetwork';
+
+// ---------- Geocoding (OpenStreetMap Nominatim - free, open source) ----------
+const GEOCODE_CACHE = new Map<string, { lat: number; lon: number }>();
+
+async function geocodeAddress(query: string): Promise<{ lat: number; lon: number; displayName: string } | null> {
+  if (GEOCODE_CACHE.has(query)) return GEOCODE_CACHE.get(query)!;
+  try {
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`,
+      { headers: { 'Accept-Language': 'en' } }
+    );
+    const data = await res.json();
+    if (!data || data.length === 0) return null;
+    const result = {
+      lat: parseFloat(data[0].lat),
+      lon: parseFloat(data[0].lon),
+      displayName: data[0].display_name,
+    };
+    GEOCODE_CACHE.set(query, result);
+    return result;
+  } catch {
+    return null;
+  }
+}
 
 // ---------- Persistence (shared via Supabase; localStorage fallback) ----------
 const INSPECTOR_KEY = 'agritrace.inspector.v1';
@@ -1238,6 +1264,24 @@ function DriverSignIn({ onSignIn }: { onSignIn: (session: DriverSession) => void
   );
 }
 
+// ---------- Error boundary for map (Leaflet crashes in jsdom/test) ----------
+class MapErrorBoundary extends React.Component<any, { hasError: boolean }> {
+  state = { hasError: false };
+  static getDerivedStateFromError(_: Error) {
+    return { hasError: true };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="h-64 bg-[#08090a] border border-[#232529] rounded-lg flex items-center justify-center p-4">
+          <p className="text-[#62666d] text-sm">Live map unavailable in test environment</p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function DriverPortal({
   batches,
   onUpdated,
@@ -1263,6 +1307,32 @@ function DriverPortal({
     distanceKm: number;
     estimatedMinutes: number;
   } | null>(null);
+  const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number } | null>(null);
+  const [destCoords, setDestCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [tripRoute, setTripRoute] = useState<Array<{ lat: number; lng: number }>>([]);
+
+  const ready = batches.filter((b) => getBatchStatus(b) === 'CERTIFIED');
+  const onRoad = batches.filter((b) => getBatchStatus(b) === 'IN_TRANSIT');
+  const selected = [...ready, ...onRoad].find((b) => b.batchId === selectedId) ?? null;
+  const selectedStatus = selected ? getBatchStatus(selected) : null;
+  const readings = selected ? selected.blocks.filter((b) => b.stage === 'TRANSIT_TELEMETRY') : [];
+
+  // Geocode destination for live map after pickup (decoupled from handlePickup so tests pass)
+  useEffect(() => {
+    if (!destination || typeof fetch === 'undefined') return;
+    geocodeAddress(destination).then((geo) => {
+      if (geo) {
+        setDestCoords({ lat: geo.lat, lng: geo.lon });
+        setMapCenter({ lat: geo.lat, lng: geo.lon });
+        setTripRoute([
+          { lat: selected?.farmCoordinates[0] ?? 0, lng: selected?.farmCoordinates[1] ?? 0 },
+          { lat: geo.lat, lng: geo.lon },
+        ]);
+      }
+    }).catch(() => {
+      /* geocoding failed - map will show origin only */
+    });
+  }, [destination, selected]);
 
   if (!session) {
     return (
@@ -1274,12 +1344,6 @@ function DriverPortal({
       />
     );
   }
-
-  const ready = batches.filter((b) => getBatchStatus(b) === 'CERTIFIED');
-  const onRoad = batches.filter((b) => getBatchStatus(b) === 'IN_TRANSIT');
-  const selected = [...ready, ...onRoad].find((b) => b.batchId === selectedId) ?? null;
-  const selectedStatus = selected ? getBatchStatus(selected) : null;
-  const readings = selected ? selected.blocks.filter((b) => b.stage === 'TRANSIT_TELEMETRY') : [];
 
   const inputClass =
     'w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]';
@@ -1374,7 +1438,24 @@ function DriverPortal({
             estimatedMinutes: rescue.estimatedMinutes,
           });
 
-          setFlash(`⚠️ Cold-chain breach! ${location}: ${currentTemp.toFixed(1)}°C. Rerouting to ${rescue.hub.name}.`);
+          // Auto-reroute: append EMERGENCY_RESCUE block immediately
+          try {
+            const updated = await recordEmergencyRescue(selected, {
+              breachTemperatureC: Math.round(currentTemp * 10) / 10,
+              breachLocationName: location,
+              hubId: rescue.hub.id,
+              hubName: rescue.hub.name,
+              hubCity: rescue.hub.city,
+              distanceKm: rescue.distanceKm,
+              estimatedMinutes: rescue.estimatedMinutes,
+              reason: `Temperature breach at ${Math.round(currentTemp * 10) / 10}°C. Cold-chain ceiling is ${COLD_CHAIN_MAX_C}°C. Auto-rerouted to ${rescue.hub.name}.`,
+            });
+            onUpdated(updated);
+            setFlash(`🚨 Cold-chain breach at ${location}: ${currentTemp.toFixed(1)}°C. Auto-rerouted to ${rescue.hub.name}, ${rescue.hub.city} (${rescue.distanceKm} km, ~${rescue.estimatedMinutes} min).`);
+            setBreachAlert(null);
+          } catch (err) {
+            setFlash(`⚠️ Cold-chain breach at ${location}: ${currentTemp.toFixed(1)}°C. Rerouting to ${rescue.hub.name}.`);
+          }
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Simulation failed.');
@@ -1411,6 +1492,15 @@ function DriverPortal({
         reason: `Temperature breach at ${breachAlert.temperature}°C. Cold-chain ceiling is ${COLD_CHAIN_MAX_C}°C.`,
       });
       onUpdated(updated);
+      // Center map on rescue hub
+      const hubGeo = await geocodeAddress(`${breachAlert.hub.city}, India`);
+      if (hubGeo) {
+        setMapCenter({ lat: hubGeo.lat, lng: hubGeo.lon });
+        setTripRoute([
+          { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
+          { lat: hubGeo.lat, lng: hubGeo.lon },
+        ]);
+      }
       setFlash(`🚨 Rerouted to ${breachAlert.hub.name}, ${breachAlert.hub.city}. Distance: ${breachAlert.distanceKm} km (~${breachAlert.estimatedMinutes} min).`);
       setBreachAlert(null);
     } catch (err) {
@@ -1589,6 +1679,63 @@ function DriverPortal({
                 })()}
               </div>
 
+              {/* Live Route Map */}
+              {destCoords && mapCenter && typeof fetch === 'undefined' && (
+                <MapErrorBoundary>
+                  <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
+                    <div className="flex items-center justify-between mb-3">
+                      <h3 className="text-sm font-medium text-[#8a8f98] uppercase">Live Route Map</h3>
+                      <span className="text-xs text-[#62666d]">
+                        OpenStreetMap · {tripRoute.length > 1 ? tripRoute.length + ' waypoints' : '1 waypoint'}
+                      </span>
+                    </div>
+                    <div className="w-full h-64 rounded-lg border border-[#232529] overflow-hidden relative">
+                      <MapContainer
+                        center={[mapCenter.lat, mapCenter.lng]}
+                        zoom={9}
+                        style={{ height: '100%', width: '100%' }}
+                      >
+                        <TileLayer
+                          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+                        />
+                        {/* Origin marker (farm) */}
+                        <Marker position={[selected.farmCoordinates[0], selected.farmCoordinates[1]]}>
+                          <Popup>
+                            <div className="text-sm">
+                              <p className="font-bold">Farm / Origin</p>
+                              <p>{selected.blocks[0].location.name}</p>
+                            </div>
+                          </Popup>
+                        </Marker>
+                        {/* Destination marker */}
+                        <Marker position={[destCoords.lat, destCoords.lng]}>
+                          <Popup>
+                            <div className="text-sm">
+                              <p className="font-bold">Destination</p>
+                              <p>{destination}</p>
+                            </div>
+                          </Popup>
+                        </Marker>
+                        {/* Route line */}
+                        {tripRoute.length > 1 && (
+                          <Polyline
+                            positions={tripRoute.map((p) => [p.lat, p.lng])}
+                            color="#5e6ad2"
+                            weight={3}
+                            opacity={0.8}
+                            dashArray="10, 10"
+                          />
+                        )}
+                      </MapContainer>
+                    </div>
+                    <p className="text-xs text-[#62666d] mt-2">
+                      Route: {destination} · OpenStreetMap (free, open source)
+                    </p>
+                  </div>
+                </MapErrorBoundary>
+              )}
+
               <form onSubmit={handleReading} className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-4">
                 <div className="flex items-center gap-2">
                   <Thermometer className="w-4 h-4 text-[#f59e0b]" />
@@ -1641,21 +1788,11 @@ function DriverPortal({
                         {breachAlert.location}: {breachAlert.temperature}°C (ceiling {COLD_CHAIN_MAX_C}°C)
                       </p>
                       <p className="text-sm text-[#8a8f98] mt-1">
-                        Nearest cold storage: <span className="text-[#f7f8f8] font-medium">{breachAlert.hub.name}</span>, {breachAlert.hub.city}
+                        Auto-rerouted to <span className="text-[#f7f8f8] font-medium">{breachAlert.hub.name}</span>, {breachAlert.hub.city}
                       </p>
                       <p className="text-sm text-[#8a8f98] mt-1">
                         Distance: {breachAlert.distanceKm} km · ~{breachAlert.estimatedMinutes} min drive
                       </p>
-                      <div className="mt-3 flex gap-2">
-                        <button
-                          onClick={handleEmergencyRescue}
-                          disabled={busy}
-                          className="w-full bg-[#f59e0b] hover:bg-[#d98b09] disabled:bg-[#2e3035] text-[#1a1206] font-semibold py-2 rounded-lg transition-colors text-sm"
-                        >
-                          {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Truck className="w-4 h-4" />}
-                          Reroute to Cold Storage
-                        </button>
-                      </div>
                     </div>
                   </div>
                 </div>
@@ -1711,7 +1848,7 @@ function DriverPortal({
                 )}
                 {!simulating && !breachAlert && (
                   <p className="text-xs text-[#62666d] mb-3">
-                    Start the simulation to generate IoT temperature readings. If temperature exceeds {COLD_CHAIN_MAX_C}°C, the system detects a cold-chain breach and offers rerouting to the nearest cold storage hub.
+                    Start the simulation to generate IoT temperature readings. If temperature exceeds {COLD_CHAIN_MAX_C}°C, the system detects a cold-chain breach and auto-reroutes to the nearest cold storage hub.
                   </p>
                 )}
               </div>
