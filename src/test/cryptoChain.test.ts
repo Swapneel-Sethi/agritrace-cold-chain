@@ -7,10 +7,12 @@ import {
   recordDriverHandoff,
   recordTransitTelemetry,
   recordRetailReceipt,
+  recordEmergencyRescue,
   getBatchStatus,
   verifyHashChainIntegrity,
   isApmcVerified,
 } from '../lib/cryptoChain';
+import { findNearestRescueHub } from '../lib/coldChainNetwork';
 
 describe('SHA-256 Hash Function', () => {
   it('produces a deterministic 64-character hex hash', async () => {
@@ -494,5 +496,55 @@ describe('Farm-to-fork pipeline', () => {
         destination: 'FreshMart DC',
       })
     ).rejects.toThrow('required');
+  });
+
+  it('reroutes to nearest cold hub on temperature breach', async () => {
+    // Get a lot that is IN_TRANSIT with a temperature breach
+    let lot = await pickup(await certify(await collect(await createLot())));
+    lot = await recordTransitTelemetry(lot, { temperatureC: 12, locationName: 'Bhiwandi bypass' });
+
+    const rescue = findNearestRescueHub(
+      lot.farmCoordinates[0],
+      lot.farmCoordinates[1],
+      lot.weightKg
+    );
+
+    const rescued = await recordEmergencyRescue(lot, {
+      breachTemperatureC: 12,
+      breachLocationName: 'Bhiwandi bypass',
+      hubId: rescue.hub.id,
+      hubName: rescue.hub.name,
+      hubCity: rescue.hub.city,
+      distanceKm: rescue.distanceKm,
+      estimatedMinutes: rescue.estimatedMinutes,
+      reason: 'Temperature breach at 12°C. Cold-chain ceiling is 8°C.',
+    });
+
+    expect(getBatchStatus(rescued)).toBe('IN_TRANSIT');
+    expect(rescued.blocks[rescued.blocks.length - 1].stage).toBe('EMERGENCY_RESCUE');
+    expect(rescued.blocks[rescued.blocks.length - 1].payload.event).toBe('TEMPERATURE_BREACH_RESCUE');
+    expect(rescued.blocks[rescued.blocks.length - 1].payload.coldChainOk).toBe(false);
+    expect(rescued.blocks[rescued.blocks.length - 1].payload.hubName).toBe(rescue.hub.name);
+
+    const integrity = await verifyHashChainIntegrity(rescued);
+    expect(integrity.isValid).toBe(true);
+  });
+
+  it('refuses rescue when not in transit', async () => {
+    const collected = await collect(await createLot());
+    const cert = await certify(collected);
+
+    await expect(
+      recordEmergencyRescue(cert, {
+        breachTemperatureC: 12,
+        breachLocationName: 'Test',
+        hubId: 'HUB-MH-01',
+        hubName: 'Test Hub',
+        hubCity: 'Test City',
+        distanceKm: 10,
+        estimatedMinutes: 15,
+        reason: 'Test breach',
+      })
+    ).rejects.toThrow('requires the lot to be In Transit');
   });
 });

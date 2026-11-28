@@ -38,6 +38,7 @@ import {
   recordDriverHandoff,
   recordTransitTelemetry,
   recordRetailReceipt,
+  recordEmergencyRescue,
   verifyHashChainIntegrity,
   isApmcVerified,
   getBatchStatus,
@@ -1253,6 +1254,15 @@ function DriverPortal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
+  const [simulating, setSimulating] = useState(false);
+  const [simulationInterval, setSimulationInterval] = useState<ReturnType<typeof setInterval> | null>(null);
+  const [breachAlert, setBreachAlert] = useState<{
+    temperature: number;
+    location: string;
+    hub: ReturnType<typeof findNearestRescueHub>['hub'];
+    distanceKm: number;
+    estimatedMinutes: number;
+  } | null>(null);
 
   if (!session) {
     return (
@@ -1318,6 +1328,93 @@ function DriverPortal({
       setCheckpoint('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to log the reading.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartSimulation = async () => {
+    if (!selected) return;
+    setError(null);
+    setBreachAlert(null);
+    setSimulating(true);
+
+    let currentTemp = Number(temperature) || 4;
+    let checkpointIndex = 0;
+    const checkpoints = ['Sinnar toll plaza', 'Igatpuri ghat section', 'Nashik bypass', 'Thane toll', 'Bhiwandi entry'];
+
+    const interval = setInterval(async () => {
+      if (!simulating) return;
+
+      currentTemp += Math.random() * 0.8 + 0.2;
+      const lat = selected.farmCoordinates[0] + (Math.random() - 0.5) * 0.1;
+      const lon = selected.farmCoordinates[1] + (Math.random() - 0.5) * 0.1;
+      const location = checkpoints[checkpointIndex % checkpoints.length];
+      checkpointIndex++;
+
+      try {
+        const updated = await recordTransitTelemetry(selected, {
+          temperatureC: Math.round(currentTemp * 10) / 10,
+          locationName: location,
+        });
+        onUpdated(updated);
+
+        if (Math.round(currentTemp * 10) / 10 > COLD_CHAIN_MAX_C && !breachAlert) {
+          setSimulating(false);
+          if (interval) clearInterval(interval);
+          setSimulationInterval(null);
+
+          const weight = selected.weightKg;
+          const rescue = findNearestRescueHub(lat, lon, weight);
+          setBreachAlert({
+            temperature: Math.round(currentTemp * 10) / 10,
+            location,
+            hub: rescue.hub,
+            distanceKm: rescue.distanceKm,
+            estimatedMinutes: rescue.estimatedMinutes,
+          });
+
+          setFlash(`⚠️ Cold-chain breach! ${location}: ${currentTemp.toFixed(1)}°C. Rerouting to ${rescue.hub.name}.`);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Simulation failed.');
+        setSimulating(false);
+        if (interval) clearInterval(interval);
+        setSimulationInterval(null);
+      }
+    }, 3000);
+
+    setSimulationInterval(interval);
+    setFlash('IoT simulation started. Temperature sensor streaming…');
+  };
+
+  const handleStopSimulation = () => {
+    setSimulating(false);
+    if (simulationInterval) clearInterval(simulationInterval);
+    setSimulationInterval(null);
+    setFlash('IoT simulation stopped.');
+  };
+
+  const handleEmergencyRescue = async () => {
+    if (!selected || !breachAlert) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const updated = await recordEmergencyRescue(selected, {
+        breachTemperatureC: breachAlert.temperature,
+        breachLocationName: breachAlert.location,
+        hubId: breachAlert.hub.id,
+        hubName: breachAlert.hub.name,
+        hubCity: breachAlert.hub.city,
+        distanceKm: breachAlert.distanceKm,
+        estimatedMinutes: breachAlert.estimatedMinutes,
+        reason: `Temperature breach at ${breachAlert.temperature}°C. Cold-chain ceiling is ${COLD_CHAIN_MAX_C}°C.`,
+      });
+      onUpdated(updated);
+      setFlash(`🚨 Rerouted to ${breachAlert.hub.name}, ${breachAlert.hub.city}. Distance: ${breachAlert.distanceKm} km (~${breachAlert.estimatedMinutes} min).`);
+      setBreachAlert(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Rescue failed.');
     } finally {
       setBusy(false);
     }
@@ -1534,6 +1631,36 @@ function DriverPortal({
                 </button>
               </form>
 
+              {breachAlert && (
+                <div className="bg-[#f43f5e]/10 border border-[#f43f5e]/30 rounded-xl p-5">
+                  <div className="flex items-start gap-3">
+                    <AlertCircle className="w-5 h-5 text-[#f43f5e] mt-0.5" />
+                    <div className="flex-1">
+                      <h3 className="text-sm font-bold text-[#f7f8f8]">⚠️ Cold-Chain Breach Detected</h3>
+                      <p className="text-sm text-[#8a8f98] mt-1">
+                        {breachAlert.location}: {breachAlert.temperature}°C (ceiling {COLD_CHAIN_MAX_C}°C)
+                      </p>
+                      <p className="text-sm text-[#8a8f98] mt-1">
+                        Nearest cold storage: <span className="text-[#f7f8f8] font-medium">{breachAlert.hub.name}</span>, {breachAlert.hub.city}
+                      </p>
+                      <p className="text-sm text-[#8a8f98] mt-1">
+                        Distance: {breachAlert.distanceKm} km · ~{breachAlert.estimatedMinutes} min drive
+                      </p>
+                      <div className="mt-3 flex gap-2">
+                        <button
+                          onClick={handleEmergencyRescue}
+                          disabled={busy}
+                          className="w-full bg-[#f59e0b] hover:bg-[#d98b09] disabled:bg-[#2e3035] text-[#1a1206] font-semibold py-2 rounded-lg transition-colors text-sm"
+                        >
+                          {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Truck className="w-4 h-4" />}
+                          Reroute to Cold Storage
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
                 <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">Readings on this trip</h3>
                 {readings.length === 0 ? (
@@ -1558,6 +1685,34 @@ function DriverPortal({
                       );
                     })}
                   </div>
+                )}
+              </div>
+
+              <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-sm font-medium text-[#8a8f98] uppercase">IoT Sensor Simulation</h3>
+                  <button
+                    onClick={simulating ? handleStopSimulation : handleStartSimulation}
+                    disabled={!selected || selectedStatus !== 'IN_TRANSIT'}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                      simulating
+                        ? 'bg-[#f59e0b]/10 text-[#f59e0b] border border-[#f59e0b]/30'
+                        : 'bg-[#5e6ad2]/10 text-[#5e6ad2] border border-[#5e6ad2]/30'
+                    }`}
+                  >
+                    {simulating ? 'Stop Simulation' : 'Start IoT Simulation'}
+                  </button>
+                </div>
+                <p className="text-xs text-[#62666d] mb-3">
+                  Simulates a refrigerated truck&apos;s temperature &amp; GPS sensor streaming live readings. Temperature drifts upward to demonstrate breach detection and automatic rerouting.
+                </p>
+                {simulating && (
+                  <p className="text-xs text-[#10b981] mb-3">📡 Sensor streaming… readings every 3 seconds.</p>
+                )}
+                {!simulating && !breachAlert && (
+                  <p className="text-xs text-[#62666d] mb-3">
+                    Start the simulation to generate IoT temperature readings. If temperature exceeds {COLD_CHAIN_MAX_C}°C, the system detects a cold-chain breach and offers rerouting to the nearest cold storage hub.
+                  </p>
                 )}
               </div>
             </div>

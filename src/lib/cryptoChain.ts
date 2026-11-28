@@ -464,6 +464,53 @@ export async function recordRetailReceipt(
 }
 
 /**
+ * Emergency rescue: reroutes a lot to the nearest cold storage hub when a
+ * temperature breach is detected. Appends an EMERGENCY_RESCUE block to the chain.
+ * The lot ID never changes — only the route and custody location do.
+ */
+export async function recordEmergencyRescue(
+  passport: BatchPassport,
+  rescue: {
+    breachTemperatureC: number;
+    breachLocationName: string;
+    hubId: string;
+    hubName: string;
+    hubCity: string;
+    distanceKm: number;
+    estimatedMinutes: number;
+    reason: string;
+  }
+): Promise<BatchPassport> {
+  assertStatus(passport, ['IN_TRANSIT'], 'Emergency rescue');
+
+  const hubName = rescue.hubName.trim();
+  const hubCity = rescue.hubCity.trim();
+
+  if (!hubName || !hubCity) {
+    throw new Error('Hub name and city are required for emergency rescue');
+  }
+
+  return appendBlock(
+    passport,
+    'EMERGENCY_RESCUE',
+    `Cold-chain reroute · ${hubName}`,
+    { name: `${hubCity} (Cold Storage)`, latitude: passport.farmCoordinates[0], longitude: passport.farmCoordinates[1] },
+    {
+      event: 'TEMPERATURE_BREACH_RESCUE',
+      breachTemperatureC: rescue.breachTemperatureC,
+      breachLocation: rescue.breachLocationName,
+      hubId: rescue.hubId,
+      hubName,
+      hubCity,
+      distanceKm: rescue.distanceKm,
+      estimatedDrivingMinutes: rescue.estimatedMinutes,
+      reason: rescue.reason,
+      coldChainOk: false,
+    }
+  );
+}
+
+/**
  * Verifies the complete integrity of the hash chain.
  * Returns true if every single block hash matches and links to the previous block.
  */
