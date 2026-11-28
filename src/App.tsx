@@ -43,12 +43,12 @@ import {
   getBatchStatus,
   findStageBlock,
 } from './lib/cryptoChain';
+import { loadBatches, saveBatches, saveBatch } from './lib/batchStore';
 import { CROP_PROFILES, calculateRemainingShelfLife } from './lib/spoilageKinetics';
 import { calculateCarbonAudit } from './lib/carbonAudit';
 import { VERIFIED_COLD_HUBS, findNearestRescueHub } from './lib/coldChainNetwork';
 
-// ---------- Persistence (demo chain lives in this browser) ----------
-const BATCHES_KEY = 'agritrace.batches.v1';
+// ---------- Persistence (shared via Supabase; localStorage fallback) ----------
 const INSPECTOR_KEY = 'agritrace.inspector.v1';
 const DRIVER_KEY = 'agritrace.driver.v1';
 const RETAIL_KEY = 'agritrace.retail.v1';
@@ -2783,7 +2783,8 @@ function QRCodes({ batches }: { batches: BatchPassport[] }) {
 // ---------- Main App ----------
 export default function App() {
   const [collapsed, setCollapsed] = useState(false);
-  const [batches, setBatches] = useState<BatchPassport[]>(loadBatches);
+  const [batches, setBatches] = useState<BatchPassport[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [inspector, setInspector] = useState<InspectorSession | null>(loadInspector);
   const [currentPath, setCurrentPath] = useState(() =>
     typeof window !== 'undefined' ? window.location.hash : '#dashboard'
@@ -2795,20 +2796,37 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
+  // Load lots from Supabase (shared across devices) with localStorage fallback.
   useEffect(() => {
-    try {
-      window.localStorage.setItem(BATCHES_KEY, JSON.stringify(batches));
-    } catch {
-      /* storage full or blocked */
-    }
-  }, [batches]);
+    let cancelled = false;
+    (async () => {
+      const all = await loadBatches();
+      if (!cancelled) {
+        setBatches(all);
+        setLoaded(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const handleBatchCreated = (passport: BatchPassport) => {
+  // Persist every lot change to Supabase (shared) and localStorage (fallback).
+  useEffect(() => {
+    if (!loaded) return;
+    (async () => {
+      await saveBatches(batches);
+    })();
+  }, [batches, loaded]);
+
+  const handleBatchCreated = async (passport: BatchPassport) => {
     setBatches((prev) => [passport, ...prev]);
+    await saveBatch(passport);
   };
 
-  const handleCertified = (passport: BatchPassport) => {
+  const handleCertified = async (passport: BatchPassport) => {
     setBatches((prev) => prev.map((b) => (b.batchId === passport.batchId ? passport : b)));
+    await saveBatch(passport);
   };
 
   const handleLotUpdated = handleCertified;
