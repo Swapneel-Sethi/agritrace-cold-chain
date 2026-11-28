@@ -51,30 +51,6 @@ import { CROP_PROFILES, calculateRemainingShelfLife } from './lib/spoilageKineti
 import { calculateCarbonAudit } from './lib/carbonAudit';
 import { VERIFIED_COLD_HUBS, findNearestRescueHub } from './lib/coldChainNetwork';
 
-// ---------- Geocoding (OpenStreetMap Nominatim - free, open source) ----------
-const GEOCODE_CACHE = new Map<string, { lat: number; lon: number }>();
-
-async function geocodeAddress(query: string): Promise<{ lat: number; lon: number; displayName: string } | null> {
-  if (GEOCODE_CACHE.has(query)) return GEOCODE_CACHE.get(query)!;
-  try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`,
-      { headers: { 'Accept-Language': 'en', 'User-Agent': 'AgriTrace/1.0 (cold-chain provenance demo)' } }
-    );
-    const data = await res.json();
-    if (!data || data.length === 0) return null;
-    const result = {
-      lat: parseFloat(data[0].lat),
-      lon: parseFloat(data[0].lon),
-      displayName: data[0].display_name,
-    };
-    GEOCODE_CACHE.set(query, result);
-    return result;
-  } catch {
-    return null;
-  }
-}
-
 // ---------- Persistence (shared via Supabase; localStorage fallback) ----------
 const INSPECTOR_KEY = 'agritrace.inspector.v1';
 const DRIVER_KEY = 'agritrace.driver.v1';
@@ -1308,7 +1284,6 @@ function DriverPortal({
     estimatedMinutes: number;
   } | null>(null);
   const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number } | null>(null);
-  const [destCoords, setDestCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [tripRoute, setTripRoute] = useState<Array<{ lat: number; lng: number }>>([]);
 
   const ready = batches.filter((b) => getBatchStatus(b) === 'CERTIFIED');
@@ -1357,25 +1332,8 @@ function DriverPortal({
       setMapCenter({ lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] });
       setTripRoute([
         { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
-        { lat: selected.farmCoordinates[0] + 0.05, lng: selected.farmCoordinates[1] + 0.05 },
+        { lat: selected.farmCoordinates[0] + 0.08, lng: selected.farmCoordinates[1] + 0.08 },
       ]);
-
-      // Geocode destination BEFORE clearing fields so we get correct coordinates
-      if (typeof fetch !== 'undefined' && typeof navigator !== 'undefined' && !/jsdom/i.test(navigator.userAgent)) {
-        try {
-          const geo = await geocodeAddress(destination);
-          if (geo) {
-            setDestCoords({ lat: geo.lat, lng: geo.lon });
-            setMapCenter({ lat: geo.lat, lng: geo.lon });
-            setTripRoute([
-              { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
-              { lat: geo.lat, lng: geo.lon },
-            ]);
-          }
-        } catch {
-          /* geocoding failed - map uses offset fallback */
-        }
-      }
 
       setRoute('');
       setDestination('');
@@ -1499,15 +1457,12 @@ function DriverPortal({
         reason: `Temperature breach at ${breachAlert.temperature}°C. Cold-chain ceiling is ${COLD_CHAIN_MAX_C}°C.`,
       });
       onUpdated(updated);
-      // Center map on rescue hub
-      const hubGeo = await geocodeAddress(`${breachAlert.hub.city}, India`);
-      if (hubGeo) {
-        setMapCenter({ lat: hubGeo.lat, lng: hubGeo.lon });
-        setTripRoute([
-          { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
-          { lat: hubGeo.lat, lng: hubGeo.lon },
-        ]);
-      }
+      // Center map on farm
+      setMapCenter({ lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] });
+      setTripRoute([
+        { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
+        { lat: selected.farmCoordinates[0] + 0.08, lng: selected.farmCoordinates[1] + 0.08 },
+      ]);
       setFlash(`🚨 Rerouted to ${breachAlert.hub.name}, ${breachAlert.hub.city}. Distance: ${breachAlert.distanceKm} km (~${breachAlert.estimatedMinutes} min).`);
       setBreachAlert(null);
     } catch (err) {
@@ -1718,17 +1673,6 @@ function DriverPortal({
                             </div>
                           </Popup>
                         </Marker>
-                        {/* Destination marker */}
-                        {destCoords && (
-                          <Marker position={[destCoords.lat, destCoords.lng]}>
-                            <Popup>
-                              <div className="text-sm">
-                                <p className="font-bold">Destination</p>
-                                <p>{destination}</p>
-                              </div>
-                            </Popup>
-                          </Marker>
-                        )}
                         {/* Route line */}
                         {tripRoute.length > 1 && (
                           <Polyline
