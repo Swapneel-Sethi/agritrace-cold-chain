@@ -25,6 +25,9 @@ describe('App Layout', () => {
     render(<App />);
     expect(screen.getAllByText('Dashboard').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('Create Batch')).toBeInTheDocument();
+    expect(screen.getByText('APMC Inspector')).toBeInTheDocument();
+    expect(screen.getByText('Driver Portal')).toBeInTheDocument();
+    expect(screen.getByText('Retail Portal')).toBeInTheDocument();
     expect(screen.getByText('Verify Passport')).toBeInTheDocument();
     expect(screen.getByText('Supply Chain')).toBeInTheDocument();
     expect(screen.getByText('Spoilage Monitor')).toBeInTheDocument();
@@ -35,10 +38,10 @@ describe('App Layout', () => {
 
   it('renders dashboard stat cards', () => {
     render(<App />);
-    expect(screen.getByText('Active Batches')).toBeInTheDocument();
-    expect(screen.getByText('Carbon Saved')).toBeInTheDocument();
-    expect(screen.getByText('Avg Spoilage Risk')).toBeInTheDocument();
-    expect(screen.getByText('Chain Integrity')).toBeInTheDocument();
+    expect(screen.getByText('Active Lots')).toBeInTheDocument();
+    expect(screen.getByText('Awaiting Collection')).toBeInTheDocument();
+    expect(screen.getByText('APMC Certified')).toBeInTheDocument();
+    expect(screen.getByText('Delivered')).toBeInTheDocument();
   });
 
   it('toggles sidebar collapse when menu button is clicked', () => {
@@ -91,10 +94,10 @@ describe('Role separation: farmer vs APMC inspector', () => {
     // Inspector must sign in first
     expect(screen.getByRole('heading', { name: 'APMC Inspector Portal' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Sign in as Inspector/i })).toBeInTheDocument();
-    expect(screen.queryByText('Inspection Queue')).not.toBeInTheDocument();
+    expect(screen.queryByText('Collection & Certification')).not.toBeInTheDocument();
   });
 
-  it('creates a batch and the QR shows AWAITING APMC status', async () => {
+  it('creates a lot and shows it as CREATED with a stable QR label', async () => {
     // 1. Create batch as farmer
     window.location.hash = '#create-batch';
     const { rerender } = render(<App />);
@@ -108,7 +111,7 @@ describe('Role separation: farmer vs APMC inspector', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: /Create Batch/i }));
 
-    await screen.findByText(/Batch passport created/i);
+    await screen.findByText(/Lot created/i);
 
     // Navigate to QR codes page
     window.location.hash = '#qr-codes';
@@ -118,7 +121,7 @@ describe('Role separation: farmer vs APMC inspector', () => {
     const batchElements = await screen.findAllByText(/BATCH-/);
     expect(batchElements.length).toBeGreaterThan(0);
 
-    // The batch should show "AWAITING APMC" status (not yet verified)
-    expect(await screen.findByText('AWAITING APMC')).toBeInTheDocument();
+    // A fresh lot is CREATED, not certified — the label asserts identity only.
+    expect((await screen.findAllByText('CREATED')).length).toBeGreaterThan(0);
   });
 });

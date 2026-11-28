@@ -21,14 +21,27 @@ import {
   ArrowRight,
   Copy,
   Check,
+  Truck,
+  Store,
+  ScanLine,
+  Thermometer,
 } from 'lucide-react';
 import {
   BatchPassport,
+  BatchStatus,
   ProduceGrade,
+  ProvenanceBlock,
+  COLD_CHAIN_MAX_C,
   createGenesisBatch,
+  recordApmcCollection,
   recordApmcInspection,
+  recordDriverHandoff,
+  recordTransitTelemetry,
+  recordRetailReceipt,
   verifyHashChainIntegrity,
   isApmcVerified,
+  getBatchStatus,
+  findStageBlock,
 } from './lib/cryptoChain';
 import { CROP_PROFILES, calculateRemainingShelfLife } from './lib/spoilageKinetics';
 import { calculateCarbonAudit } from './lib/carbonAudit';
@@ -37,11 +50,44 @@ import { VERIFIED_COLD_HUBS, findNearestRescueHub } from './lib/coldChainNetwork
 // ---------- Persistence (demo chain lives in this browser) ----------
 const BATCHES_KEY = 'agritrace.batches.v1';
 const INSPECTOR_KEY = 'agritrace.inspector.v1';
+const DRIVER_KEY = 'agritrace.driver.v1';
+const RETAIL_KEY = 'agritrace.retail.v1';
 
 export interface InspectorSession {
   name: string;
   certificationId: string;
   market: string;
+}
+
+export interface DriverSession {
+  name: string;
+  vehicleNumber: string;
+  transporter: string;
+}
+
+export interface RetailSession {
+  storeName: string;
+  storeId: string;
+  receivedBy: string;
+}
+
+function loadSession<T>(key: string): T | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSession<T>(key: string, value: T | null) {
+  try {
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* storage full or blocked */
+  }
 }
 
 function loadBatches(): BatchPassport[] {
@@ -82,6 +128,8 @@ function Sidebar({
     { icon: LayoutDashboard, label: 'Dashboard', href: '#dashboard' },
     { icon: Package, label: 'Create Batch', href: '#create-batch' },
     { icon: BadgeCheck, label: 'APMC Inspector', href: '#apmc-inspector' },
+    { icon: Truck, label: 'Driver Portal', href: '#driver' },
+    { icon: Store, label: 'Retail Portal', href: '#retail' },
     { icon: ShieldCheck, label: 'Verify Passport', href: '#verify-passport' },
     { icon: Activity, label: 'Supply Chain', href: '#supply-chain' },
     { icon: BarChart3, label: 'Spoilage Monitor', href: '#spoilage-monitor' },
@@ -187,26 +235,38 @@ function StatCard({ title, value, delta, icon: Icon }: { title: string; value: s
   );
 }
 
-// ---------- Component: StatusPill ----------
-function StatusPill({ verified }: { verified: boolean }) {
+// ---------- Component: BatchStatusPill ----------
+const STATUS_PILL_STYLES: Record<BatchStatus, { className: string; icon: 'ok' | 'wait' | 'info' }> = {
+  CREATED: { className: 'bg-[#62666d]/10 text-[#8a8f98] border border-[#62666d]/30', icon: 'wait' },
+  COLLECTED: { className: 'bg-[#5e6ad2]/10 text-[#8b95e8] border border-[#5e6ad2]/30', icon: 'info' },
+  CERTIFIED: { className: 'bg-[#10b981]/10 text-[#10b981] border border-[#10b981]/30', icon: 'ok' },
+  IN_TRANSIT: { className: 'bg-[#f59e0b]/10 text-[#f59e0b] border border-[#f59e0b]/30', icon: 'info' },
+  DELIVERED: { className: 'bg-[#06b6d4]/10 text-[#22d3ee] border border-[#06b6d4]/30', icon: 'ok' },
+};
+
+const STATUS_PILL_LABELS: Record<BatchStatus, string> = {
+  CREATED: 'CREATED',
+  COLLECTED: 'COLLECTED',
+  CERTIFIED: 'APMC CERTIFIED',
+  IN_TRANSIT: 'IN TRANSIT',
+  DELIVERED: 'DELIVERED',
+};
+
+function BatchStatusPill({ status }: { status: BatchStatus }) {
+  const style = STATUS_PILL_STYLES[status];
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${
-        verified
-          ? 'bg-[#10b981]/10 text-[#10b981] border border-[#10b981]/30'
-          : 'bg-[#f59e0b]/10 text-[#f59e0b] border border-[#f59e0b]/30'
-      }`}
-    >
-      {verified ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertCircle className="w-3.5 h-3.5" />}
-      {verified ? 'APMC VERIFIED' : 'AWAITING APMC'}
+    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${style.className}`}>
+      {style.icon === 'ok' ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertCircle className="w-3.5 h-3.5" />}
+      {STATUS_PILL_LABELS[status]}
     </span>
   );
 }
 
 // ---------- Page: Dashboard ----------
 function Dashboard({ batches }: { batches: BatchPassport[] }) {
-  const verifiedCount = batches.filter(isApmcVerified).length;
-  const pendingCount = batches.length - verifiedCount;
+  const byStatus = (status: BatchStatus) => batches.filter((b) => getBatchStatus(b) === status).length;
+  const certifiedCount = batches.filter(isApmcVerified).length;
+  const inFlight = byStatus('IN_TRANSIT') + byStatus('CERTIFIED');
 
   return (
     <div className="space-y-6">
@@ -216,37 +276,49 @@ function Dashboard({ batches }: { batches: BatchPassport[] }) {
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard title="Active Batches" value={String(batches.length)} delta="this session" icon={Package} />
+        <StatCard title="Active Lots" value={String(batches.length)} delta="this session" icon={Package} />
+        <StatCard
+          title="Awaiting Collection"
+          value={String(byStatus('CREATED'))}
+          delta={byStatus('COLLECTED') > 0 ? `${byStatus('COLLECTED')} with inspector` : 'queue clear'}
+          icon={ScanLine}
+        />
         <StatCard
           title="APMC Certified"
-          value={String(verifiedCount)}
-          delta={pendingCount > 0 ? `${pendingCount} pending` : 'all clear'}
+          value={String(certifiedCount)}
+          delta={inFlight > 0 ? `${inFlight} in the chain` : 'all clear'}
           icon={BadgeCheck}
         />
-        <StatCard title="Carbon Saved" value="1.2t" delta="-12% vs baseline" icon={BarChart3} />
-        <StatCard title="Avg Spoilage Risk" value="Low" delta="2 batches critical" icon={AlertCircle} />
-        <StatCard title="Chain Integrity" value="100%" delta="All verified" icon={ShieldCheck} />
+        <StatCard
+          title="Delivered"
+          value={String(byStatus('DELIVERED'))}
+          delta={byStatus('IN_TRANSIT') > 0 ? `${byStatus('IN_TRANSIT')} in transit` : 'no trucks out'}
+          icon={Truck}
+        />
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 bg-[#0f1011] border border-[#232529] rounded-xl p-6">
           <h2 className="text-lg font-bold text-[#f7f8f8] mb-4">Recent Activity</h2>
           <div className="space-y-3">
-            {batches.slice(0, 5).map((batch) => (
-              <div key={batch.batchId} className="flex items-center gap-3 py-2 border-b border-[#161719]/50 last:border-0">
-                <div className={`w-2 h-2 rounded-full ${isApmcVerified(batch) ? 'bg-[#10b981]' : 'bg-[#f59e0b]'}`} />
-                <div className="flex-1 min-w-0">
-                  <p className="text-sm text-[#f7f8f8] font-mono truncate">{batch.batchId}</p>
-                  <p className="text-xs text-[#62666d]">
-                    {batch.crop} · {batch.farmerName}
-                  </p>
+            {batches.slice(0, 5).map((batch) => {
+              const status = getBatchStatus(batch);
+              return (
+                <div key={batch.batchId} className="flex items-center gap-3 py-2 border-b border-[#161719]/50 last:border-0">
+                  <div className={`w-2 h-2 rounded-full ${status === 'CREATED' ? 'bg-[#62666d]' : status === 'DELIVERED' ? 'bg-[#06b6d4]' : 'bg-[#10b981]'}`} />
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm text-[#f7f8f8] font-mono truncate">{batch.batchId}</p>
+                    <p className="text-xs text-[#62666d]">
+                      {batch.crop} · {batch.farmerName} · {batch.blocks.length} blocks
+                    </p>
+                  </div>
+                  <BatchStatusPill status={status} />
                 </div>
-                <StatusPill verified={isApmcVerified(batch)} />
-              </div>
-            ))}
+              );
+            })}
             {batches.length === 0 && (
               <p className="text-sm text-[#62666d] py-6 text-center">
-                No batches yet. Create one from the farmer portal.
+                No lots yet. Create one from the farmer portal.
               </p>
             )}
           </div>
@@ -369,11 +441,13 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
         <div className="bg-[#0f1011] border border-[#10b981]/30 rounded-xl p-6">
           <div className="flex items-center gap-3 mb-4">
             <CheckCircle2 className="w-5 h-5 text-[#10b981]" />
-            <span className="font-medium text-[#f7f8f8]">Batch passport created — now awaiting APMC inspection</span>
+            <span className="font-medium text-[#f7f8f8]">
+              Lot created — this ID and its QR label never change
+            </span>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
             <div>
-              <p className="text-xs text-[#62666d] uppercase">Batch ID</p>
+              <p className="text-xs text-[#62666d] uppercase">Lot ID</p>
               <p className="font-mono text-[#f7f8f8]">{createdPassport.batchId}</p>
             </div>
             <div>
@@ -387,9 +461,9 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
               </p>
             </div>
             <div>
-              <p className="text-xs text-[#62666d] uppercase">Certification</p>
+              <p className="text-xs text-[#62666d] uppercase">Status</p>
               <div className="mt-1">
-                <StatusPill verified={false} />
+                <BatchStatusPill status={getBatchStatus(createdPassport)} />
               </div>
             </div>
             <div className="md:col-span-2">
@@ -403,7 +477,7 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
               className="inline-flex items-center gap-2 bg-[#5e6ad2] hover:bg-[#4a56b8] text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors"
             >
               <QrCode className="w-4 h-4" />
-              Print batch QR label
+              Print lot QR label
             </a>
             <button
               onClick={resetForm}
@@ -413,7 +487,8 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
             </button>
           </div>
           <p className="mt-4 text-xs text-[#62666d]">
-            The APMC inspector certifies this batch from their own portal. No inspector details are needed from you.
+            Hand this label to the APMC collection agent. The QR points at this lot's passport — every later
+            handoff is added behind that link, so the sticker is printed once and never replaced.
           </p>
         </div>
       )}
@@ -654,7 +729,8 @@ function InspectionPanel({
           <h2 className="text-lg font-bold text-[#f7f8f8]">Inspection signed</h2>
         </div>
         <p className="text-sm text-[#8a8f98]">
-          {batch.batchId} is now APMC-verified. The batch QR already shows the new status — no reprint needed.
+          {batch.batchId} is now APMC-certified. The same lot QR label resolves to your signed grade — nothing is
+          reprinted. The lot is now ready for driver pickup.
         </p>
       </div>
     );
@@ -744,29 +820,141 @@ function InspectionPanel({
   );
 }
 
+// ---------- Component: CollectionForm ----------
+function CollectionForm({
+  batch,
+  inspector,
+  onCollected,
+}: {
+  batch: BatchPassport;
+  inspector: InspectorSession;
+  onCollected: (passport: BatchPassport) => void;
+}) {
+  const [collectorName, setCollectorName] = useState(inspector.name);
+  const [collectorId, setCollectorId] = useState(inspector.certificationId);
+  const [weight, setWeight] = useState(String(batch.weightKg));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setBusy(true);
+    try {
+      const updated = await recordApmcCollection(batch, {
+        collectorName,
+        collectorId,
+        market: inspector.market,
+        weightAcceptedKg: Number(weight),
+        locationName: batch.blocks[0].location.name,
+      });
+      onCollected(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to register the collection.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const inputClass =
+    'w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]';
+
+  return (
+    <form onSubmit={handleSubmit} className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-4">
+      <div>
+        <h2 className="text-lg font-bold text-[#f7f8f8]">{batch.batchId}</h2>
+        <p className="text-sm text-[#8a8f98]">
+          {batch.crop} {batch.variety ? `· ${batch.variety}` : ''} · {batch.weightKg} kg · {batch.farmerName}
+        </p>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+        <div className="p-3 rounded bg-[#08090a] border border-[#161719]">
+          <p className="text-xs text-[#62666d] uppercase">Farmer</p>
+          <p className="text-[#f7f8f8]">{batch.farmerName}</p>
+        </div>
+        <div className="p-3 rounded bg-[#08090a] border border-[#161719]">
+          <p className="text-xs text-[#62666d] uppercase">Pickup Location</p>
+          <p className="text-[#f7f8f8]">{batch.blocks[0].location.name}</p>
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3 rounded bg-[#f43f5e]/10 border border-[#f43f5e]/20 text-sm text-[#f43f5e]">{error}</div>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Collector Name</label>
+          <input value={collectorName} onChange={(e) => setCollectorName(e.target.value)} className={inputClass} />
+        </div>
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Collector ID</label>
+          <input value={collectorId} onChange={(e) => setCollectorId(e.target.value)} className={inputClass} />
+        </div>
+      </div>
+
+      <div className="space-y-2">
+        <label className="text-xs font-medium text-[#8a8f98] uppercase">Weight Accepted (kg)</label>
+        <input
+          type="number"
+          min="0"
+          step="0.1"
+          value={weight}
+          onChange={(e) => setWeight(e.target.value)}
+          className={inputClass}
+        />
+      </div>
+
+      <p className="text-xs text-[#62666d]">
+        Registering custody appends a handoff block to this lot. The lot ID and its printed QR label do not change.
+      </p>
+
+      <button
+        type="submit"
+        disabled={busy}
+        className="w-full bg-[#5e6ad2] hover:bg-[#4a56b8] disabled:bg-[#2e3035] text-white font-semibold py-3 rounded-lg transition-colors flex items-center justify-center gap-2"
+      >
+        {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <ScanLine className="w-4 h-4" />}
+        Register Collection
+      </button>
+    </form>
+  );
+}
+
 function ApmcInspector({
   batches,
   inspector,
   onSignIn,
   onSignOut,
-  onCertified,
+  onUpdated,
 }: {
   batches: BatchPassport[];
   inspector: InspectorSession | null;
   onSignIn: (session: InspectorSession) => void;
   onSignOut: () => void;
-  onCertified: (passport: BatchPassport) => void;
+  onUpdated: (passport: BatchPassport) => void;
 }) {
+  const [tab, setTab] = useState<'collect' | 'inspect'>('collect');
+  const [collectId, setCollectId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [justCertified, setJustCertified] = useState<BatchPassport | null>(null);
+  const [flash, setFlash] = useState<{ kind: 'collected' | 'certified'; batch: BatchPassport } | null>(null);
 
   if (!inspector) {
     return <InspectorSignIn onSignIn={onSignIn} />;
   }
 
-  const pending = batches.filter((b) => !isApmcVerified(b));
+  const awaitingCollection = batches.filter((b) => getBatchStatus(b) === 'CREATED');
+  const awaitingInspection = batches.filter((b) => getBatchStatus(b) === 'COLLECTED');
   const certified = batches.filter(isApmcVerified);
-  const selected = pending.find((b) => b.batchId === selectedId) ?? null;
+
+  const collectBatch = awaitingCollection.find((b) => b.batchId === collectId) ?? null;
+  const inspectBatch = awaitingInspection.find((b) => b.batchId === selectedId) ?? null;
+
+  const tabClass = (active: boolean) =>
+    `px-4 py-2 rounded-lg text-sm font-medium transition-colors ${
+      active ? 'bg-[#161719] text-[#f7f8f8] border border-[#5e6ad2]' : 'text-[#8a8f98] hover:text-white border border-transparent'
+    }`;
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">
@@ -776,8 +964,8 @@ function ApmcInspector({
             <BadgeCheck className="w-4 h-4 text-[#10b981]" />
             <span className="text-xs font-medium text-[#10b981] uppercase tracking-wider">APMC Inspector Portal</span>
           </div>
-          <h1 className="text-2xl font-bold text-[#f7f8f8]">Inspection Queue</h1>
-          <p className="text-[#8a8f98]">Verify produce and sign the certification onto the hash chain.</p>
+          <h1 className="text-2xl font-bold text-[#f7f8f8]">Collection &amp; Certification</h1>
+          <p className="text-[#8a8f98]">Take custody of the lot, then sign the grade onto its chain.</p>
         </div>
         <div className="flex items-center gap-3 bg-[#0f1011] border border-[#232529] rounded-xl px-4 py-3">
           <div className="w-9 h-9 rounded-full bg-[#10b981]/10 border border-[#10b981]/30 flex items-center justify-center text-[#10b981] text-sm font-bold">
@@ -801,8 +989,12 @@ function ApmcInspector({
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-5">
+          <p className="text-xs text-[#62666d] uppercase tracking-wider">Awaiting Collection</p>
+          <p className="text-2xl font-bold text-[#8a8f98] mt-1">{awaitingCollection.length}</p>
+        </div>
+        <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-5">
           <p className="text-xs text-[#62666d] uppercase tracking-wider">Awaiting Inspection</p>
-          <p className="text-2xl font-bold text-[#f59e0b] mt-1">{pending.length}</p>
+          <p className="text-2xl font-bold text-[#f59e0b] mt-1">{awaitingInspection.length}</p>
         </div>
         <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-5">
           <p className="text-xs text-[#62666d] uppercase tracking-wider">Certified By You</p>
@@ -810,91 +1002,140 @@ function ApmcInspector({
             {certified.filter((b) => b.apmcVerification?.certificationId === inspector.certificationId).length}
           </p>
         </div>
-        <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-5">
-          <p className="text-xs text-[#62666d] uppercase tracking-wider">Total Batches</p>
-          <p className="text-2xl font-bold text-[#f7f8f8] mt-1">{batches.length}</p>
-        </div>
       </div>
 
-      {justCertified && (
+      {flash && (
         <div className="flex flex-wrap items-start justify-between gap-3 bg-[#10b981]/5 border border-[#10b981]/30 rounded-xl p-5">
           <div className="flex items-start gap-3">
             <CheckCircle2 className="w-5 h-5 text-[#10b981] mt-0.5" />
             <div>
-              <p className="font-medium text-[#f7f8f8]">Inspection signed</p>
+              <p className="font-medium text-[#f7f8f8]">
+                {flash.kind === 'collected' ? 'Custody registered' : 'Inspection signed'}
+              </p>
               <p className="text-sm text-[#8a8f98]">
-                {justCertified.batchId} is now APMC-verified. The batch QR already shows the new status — no reprint
-                needed.
+                {flash.kind === 'collected'
+                  ? `${flash.batch.batchId} is now in APMC custody and ready for inspection.`
+                  : `${flash.batch.batchId} is APMC-certified. The same QR label now resolves to the signed grade.`}
               </p>
             </div>
           </div>
-          <button
-            onClick={() => setJustCertified(null)}
-            className="text-xs text-[#8a8f98] hover:text-white px-3 py-1.5 rounded-lg border border-[#232529] hover:bg-[#161719]"
-          >
-            Dismiss
-          </button>
+          <div className="flex items-center gap-2">
+            {flash.kind === 'collected' && (
+              <button
+                onClick={() => {
+                  setTab('inspect');
+                  setSelectedId(flash.batch.batchId);
+                  setFlash(null);
+                }}
+                className="text-xs text-[#f7f8f8] px-3 py-1.5 rounded-lg bg-[#5e6ad2] hover:bg-[#4a56b8]"
+              >
+                Inspect now
+              </button>
+            )}
+            <button
+              onClick={() => setFlash(null)}
+              className="text-xs text-[#8a8f98] hover:text-white px-3 py-1.5 rounded-lg border border-[#232529] hover:bg-[#161719]"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
+      <div className="flex gap-2">
+        <button onClick={() => setTab('collect')} className={tabClass(tab === 'collect')}>
+          1 · Collect
+        </button>
+        <button onClick={() => setTab('inspect')} className={tabClass(tab === 'inspect')}>
+          2 · Inspect &amp; Certify
+        </button>
+      </div>
+
       <div className="flex flex-col lg:flex-row gap-6">
         <div className="lg:w-80 flex-shrink-0">
-          <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">Pending Batches</h3>
+          <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">
+            {tab === 'collect' ? 'Lots awaiting collection' : 'Lots in custody'}
+          </h3>
           <div className="space-y-2 max-h-[520px] overflow-y-auto">
-            {pending.map((b) => (
-              <button
-                key={b.batchId}
-                onClick={() => setSelectedId(b.batchId)}
-                className={`w-full text-left p-3 rounded-lg border transition-colors ${
-                  selectedId === b.batchId
-                    ? 'bg-[#161719] border-[#5e6ad2]'
-                    : 'bg-[#0f1011] border-[#232529] hover:border-[#3a3d44]'
-                }`}
-              >
-                <p className="text-sm font-mono text-[#f7f8f8]">{b.batchId}</p>
-                <p className="text-xs text-[#62666d]">
-                  {b.crop} · {b.weightKg} kg
-                </p>
-                <p className="text-xs text-[#8a8f98] mt-1">
-                  {b.farmerName} · {b.blocks[0].location.name}
-                </p>
-              </button>
-            ))}
-            {pending.length === 0 && (
+            {(tab === 'collect' ? awaitingCollection : awaitingInspection).map((b) => {
+              const activeId = tab === 'collect' ? collectId : selectedId;
+              return (
+                <button
+                  key={b.batchId}
+                  onClick={() => (tab === 'collect' ? setCollectId(b.batchId) : setSelectedId(b.batchId))}
+                  className={`w-full text-left p-3 rounded-lg border transition-colors ${
+                    activeId === b.batchId
+                      ? 'bg-[#161719] border-[#5e6ad2]'
+                      : 'bg-[#0f1011] border-[#232529] hover:border-[#3a3d44]'
+                  }`}
+                >
+                  <p className="text-sm font-mono text-[#f7f8f8]">{b.batchId}</p>
+                  <p className="text-xs text-[#62666d]">
+                    {b.crop} · {b.weightKg} kg
+                  </p>
+                  <p className="text-xs text-[#8a8f98] mt-1">
+                    {b.farmerName} · {b.blocks[0].location.name}
+                  </p>
+                </button>
+              );
+            })}
+            {(tab === 'collect' ? awaitingCollection : awaitingInspection).length === 0 && (
               <div className="p-4 rounded-lg bg-[#0f1011] border border-[#232529] text-sm text-[#62666d]">
-                Queue is clear. Nothing waiting for inspection.
+                {tab === 'collect'
+                  ? 'No lots waiting for collection.'
+                  : 'Queue is clear. Nothing waiting for inspection.'}
               </div>
             )}
           </div>
         </div>
 
         <div className="flex-1 min-w-0">
-          {!selected ? (
-            <div className="flex flex-col items-center justify-center h-80 bg-[#0f1011] rounded-xl border border-[#232529] text-center px-6">
-              <ClipboardCheck className="w-12 h-12 text-[#232529] mb-3" />
-              <p className="text-[#62666d]">
-                Select a pending batch to inspect it. You will sign the certification with your APMC ID.
-              </p>
-            </div>
-          ) : (
+          {tab === 'collect' ? (
+            collectBatch ? (
+              <CollectionForm
+                key={collectBatch.batchId}
+                batch={collectBatch}
+                inspector={inspector}
+                onCollected={(updated) => {
+                  onUpdated(updated);
+                  setFlash({ kind: 'collected', batch: updated });
+                  setCollectId(null);
+                }}
+              />
+            ) : (
+              <div className="flex flex-col items-center justify-center h-80 bg-[#0f1011] rounded-xl border border-[#232529] text-center px-6">
+                <ScanLine className="w-12 h-12 text-[#232529] mb-3" />
+                <p className="text-[#62666d]">
+                  Select a lot the farmer handed over. Registering it records the custody transfer on the chain.
+                </p>
+              </div>
+            )
+          ) : inspectBatch ? (
             <InspectionPanel
-              key={selected.batchId}
-              batch={selected}
+              key={inspectBatch.batchId}
+              batch={inspectBatch}
               inspector={inspector}
               onCertified={(updated) => {
-                onCertified(updated);
-                setJustCertified(updated);
+                onUpdated(updated);
+                setFlash({ kind: 'certified', batch: updated });
                 setSelectedId(null);
               }}
             />
+          ) : (
+            <div className="flex flex-col items-center justify-center h-80 bg-[#0f1011] rounded-xl border border-[#232529] text-center px-6">
+              <ClipboardCheck className="w-12 h-12 text-[#232529] mb-3" />
+              <p className="text-[#62666d]">
+                Select a lot in custody to inspect it. You will sign the certification with your APMC ID.
+              </p>
+            </div>
           )}
         </div>
       </div>
 
       <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
-        <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-4">Certified Batches</h3>
+        <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-4">Certified Lots</h3>
         {certified.length === 0 ? (
-          <p className="text-sm text-[#62666d]">No batches certified yet.</p>
+          <p className="text-sm text-[#62666d]">No lots certified yet.</p>
         ) : (
           <div className="space-y-2">
             {certified.map((b) => (
@@ -909,7 +1150,7 @@ function ApmcInspector({
                   </p>
                 </div>
                 <div className="text-right">
-                  <StatusPill verified />
+                  <BatchStatusPill status={getBatchStatus(b)} />
                   <p className="text-[10px] text-[#62666d] mt-1">
                     {b.apmcVerification ? formatDate(b.apmcVerification.verifiedAt) : ''}
                   </p>
@@ -918,6 +1159,722 @@ function ApmcInspector({
             ))}
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+// ---------- Page: Driver Portal ----------
+function DriverSignIn({ onSignIn }: { onSignIn: (session: DriverSession) => void }) {
+  const [form, setForm] = useState({ name: '', vehicleNumber: '', transporter: '' });
+  const [error, setError] = useState<string | null>(null);
+
+  const inputClass =
+    'w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]';
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!form.name.trim() || !form.vehicleNumber.trim() || !form.transporter.trim()) {
+      setError('Driver name, vehicle number and transporter are required.');
+      return;
+    }
+    onSignIn({
+      name: form.name.trim(),
+      vehicleNumber: form.vehicleNumber.trim(),
+      transporter: form.transporter.trim(),
+    });
+  };
+
+  return (
+    <div className="max-w-md mx-auto">
+      <div className="flex items-center gap-2 mb-1">
+        <Truck className="w-4 h-4 text-[#3b82f6]" />
+        <span className="text-xs font-medium text-[#3b82f6] uppercase tracking-wider">Driver Portal</span>
+      </div>
+      <h1 className="text-2xl font-bold text-[#f7f8f8]">Sign in to move a lot</h1>
+      <p className="text-[#8a8f98] mb-6">Your identity is written into every transport block you sign.</p>
+
+      <form onSubmit={handleSubmit} className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-4">
+        {error && (
+          <div className="p-3 rounded bg-[#f43f5e]/10 border border-[#f43f5e]/20 text-sm text-[#f43f5e]">{error}</div>
+        )}
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Driver Name</label>
+          <input
+            value={form.name}
+            onChange={(e) => setForm({ ...form, name: e.target.value })}
+            placeholder="e.g. Imran Shaikh"
+            className={inputClass}
+          />
+        </div>
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Vehicle Number</label>
+          <input
+            value={form.vehicleNumber}
+            onChange={(e) => setForm({ ...form, vehicleNumber: e.target.value })}
+            placeholder="e.g. MH-15-GQ-4471"
+            className={inputClass}
+          />
+        </div>
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Transporter</label>
+          <input
+            value={form.transporter}
+            onChange={(e) => setForm({ ...form, transporter: e.target.value })}
+            placeholder="e.g. Sahyadri Cold Logistics"
+            className={inputClass}
+          />
+        </div>
+        <button
+          type="submit"
+          className="w-full bg-[#5e6ad2] hover:bg-[#4a56b8] text-white font-semibold py-3 rounded-lg transition-colors flex items-center justify-center gap-2"
+        >
+          <Truck className="w-4 h-4" />
+          Sign in
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function DriverPortal({
+  batches,
+  onUpdated,
+}: {
+  batches: BatchPassport[];
+  onUpdated: (passport: BatchPassport) => void;
+}) {
+  const [session, setSession] = useState<DriverSession | null>(() => loadSession<DriverSession>(DRIVER_KEY));
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [route, setRoute] = useState('');
+  const [destination, setDestination] = useState('');
+  const [checkpoint, setCheckpoint] = useState('');
+  const [temperature, setTemperature] = useState('4');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [flash, setFlash] = useState<string | null>(null);
+
+  if (!session) {
+    return (
+      <DriverSignIn
+        onSignIn={(s) => {
+          setSession(s);
+          saveSession(DRIVER_KEY, s);
+        }}
+      />
+    );
+  }
+
+  const ready = batches.filter((b) => getBatchStatus(b) === 'CERTIFIED');
+  const onRoad = batches.filter((b) => getBatchStatus(b) === 'IN_TRANSIT');
+  const selected = [...ready, ...onRoad].find((b) => b.batchId === selectedId) ?? null;
+  const selectedStatus = selected ? getBatchStatus(selected) : null;
+  const readings = selected ? selected.blocks.filter((b) => b.stage === 'TRANSIT_TELEMETRY') : [];
+
+  const inputClass =
+    'w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]';
+
+  const signOut = () => {
+    setSession(null);
+    saveSession(DRIVER_KEY, null);
+    setSelectedId(null);
+  };
+
+  const handlePickup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selected) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const updated = await recordDriverHandoff(selected, {
+        driverName: session.name,
+        vehicleNumber: session.vehicleNumber,
+        transporter: session.transporter,
+        route,
+        destination,
+      });
+      onUpdated(updated);
+      setFlash(`${selected.batchId} picked up. Temperature readings can now be logged.`);
+      setRoute('');
+      setDestination('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to record the pickup.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReading = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selected) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const updated = await recordTransitTelemetry(selected, {
+        temperatureC: Number(temperature),
+        locationName: checkpoint,
+      });
+      onUpdated(updated);
+      setCheckpoint('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to log the reading.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="max-w-7xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 mb-1">
+            <Truck className="w-4 h-4 text-[#3b82f6]" />
+            <span className="text-xs font-medium text-[#3b82f6] uppercase tracking-wider">Driver Portal</span>
+          </div>
+          <h1 className="text-2xl font-bold text-[#f7f8f8]">Transport</h1>
+          <p className="text-[#8a8f98]">Scan the lot label, then log the cold-chain leg.</p>
+        </div>
+        <div className="flex items-center gap-3 bg-[#0f1011] border border-[#232529] rounded-xl px-4 py-3">
+          <div className="w-9 h-9 rounded-full bg-[#3b82f6]/10 border border-[#3b82f6]/30 flex items-center justify-center text-[#3b82f6] text-sm font-bold">
+            {session.name.charAt(0).toUpperCase()}
+          </div>
+          <div className="text-sm">
+            <p className="text-[#f7f8f8] font-medium">{session.name}</p>
+            <p className="text-xs text-[#62666d]">
+              {session.vehicleNumber} · {session.transporter}
+            </p>
+          </div>
+          <button
+            onClick={signOut}
+            title="Sign out"
+            className="ml-2 p-2 rounded-lg text-[#8a8f98] hover:bg-[#161719] hover:text-white"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {flash && (
+        <div className="flex items-start justify-between gap-3 bg-[#10b981]/5 border border-[#10b981]/30 rounded-xl p-4">
+          <div className="flex items-start gap-3">
+            <CheckCircle2 className="w-5 h-5 text-[#10b981] mt-0.5" />
+            <p className="text-sm text-[#f7f8f8]">{flash}</p>
+          </div>
+          <button onClick={() => setFlash(null)} className="text-xs text-[#8a8f98] hover:text-white">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="flex flex-col lg:flex-row gap-6">
+        <div className="lg:w-80 flex-shrink-0 space-y-6">
+          <div>
+            <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">Ready for pickup</h3>
+            <div className="space-y-2">
+              {ready.map((b) => (
+                <button
+                  key={b.batchId}
+                  onClick={() => setSelectedId(b.batchId)}
+                  className={`w-full text-left p-3 rounded-lg border transition-colors ${
+                    selectedId === b.batchId
+                      ? 'bg-[#161719] border-[#5e6ad2]'
+                      : 'bg-[#0f1011] border-[#232529] hover:border-[#3a3d44]'
+                  }`}
+                >
+                  <p className="text-sm font-mono text-[#f7f8f8]">{b.batchId}</p>
+                  <p className="text-xs text-[#62666d]">
+                    {b.crop} · {b.weightKg} kg · {b.apmcVerification?.finalGrade}
+                  </p>
+                </button>
+              ))}
+              {ready.length === 0 && (
+                <div className="p-4 rounded-lg bg-[#0f1011] border border-[#232529] text-sm text-[#62666d]">
+                  No certified lots waiting.
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">On the road</h3>
+            <div className="space-y-2">
+              {onRoad.map((b) => (
+                <button
+                  key={b.batchId}
+                  onClick={() => setSelectedId(b.batchId)}
+                  className={`w-full text-left p-3 rounded-lg border transition-colors ${
+                    selectedId === b.batchId
+                      ? 'bg-[#161719] border-[#5e6ad2]'
+                      : 'bg-[#0f1011] border-[#232529] hover:border-[#3a3d44]'
+                  }`}
+                >
+                  <p className="text-sm font-mono text-[#f7f8f8]">{b.batchId}</p>
+                  <p className="text-xs text-[#62666d]">
+                    {b.blocks.filter((x) => x.stage === 'TRANSIT_TELEMETRY').length} readings
+                  </p>
+                </button>
+              ))}
+              {onRoad.length === 0 && (
+                <div className="p-4 rounded-lg bg-[#0f1011] border border-[#232529] text-sm text-[#62666d]">
+                  Nothing in transit.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 min-w-0">
+          {!selected ? (
+            <div className="flex flex-col items-center justify-center h-96 bg-[#0f1011] rounded-xl border border-[#232529] text-center px-6">
+              <Truck className="w-12 h-12 text-[#232529] mb-3" />
+              <p className="text-[#62666d]">Select a lot to start or continue its trip.</p>
+            </div>
+          ) : selectedStatus === 'CERTIFIED' ? (
+            <form onSubmit={handlePickup} className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-4">
+              <div>
+                <h2 className="text-lg font-bold text-[#f7f8f8]">{selected.batchId}</h2>
+                <p className="text-sm text-[#8a8f98]">
+                  {selected.crop} · {selected.weightKg} kg · {selected.apmcVerification?.finalGrade}
+                </p>
+              </div>
+              {error && (
+                <div className="p-3 rounded bg-[#f43f5e]/10 border border-[#f43f5e]/20 text-sm text-[#f43f5e]">
+                  {error}
+                </div>
+              )}
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[#8a8f98] uppercase">Route</label>
+                <input
+                  value={route}
+                  onChange={(e) => setRoute(e.target.value)}
+                  placeholder="e.g. Nashik → Mumbai via NH-60"
+                  className={inputClass}
+                />
+              </div>
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[#8a8f98] uppercase">Destination</label>
+                <input
+                  value={destination}
+                  onChange={(e) => setDestination(e.target.value)}
+                  placeholder="e.g. FreshMart DC, Bhiwandi"
+                  className={inputClass}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full bg-[#3b82f6] hover:bg-[#2f6fd0] disabled:bg-[#2e3035] text-white font-semibold py-3 rounded-lg transition-colors flex items-center justify-center gap-2"
+              >
+                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Truck className="w-4 h-4" />}
+                Start Trip
+              </button>
+            </form>
+          ) : (
+            <div className="space-y-4">
+              <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold text-[#f7f8f8]">{selected.batchId}</h2>
+                    <p className="text-sm text-[#8a8f98]">
+                      {selected.crop} · {selected.weightKg} kg
+                    </p>
+                  </div>
+                  <BatchStatusPill status={selectedStatus ?? 'IN_TRANSIT'} />
+                </div>
+                {(() => {
+                  const pickup = findStageBlock(selected, 'DRIVER_HANDOFF');
+                  return pickup ? (
+                    <p className="text-xs text-[#62666d] mt-3">
+                      Picked up by {String(pickup.payload.driverName)} · {String(pickup.payload.vehicleNumber)} ·{' '}
+                      {String(pickup.payload.route)}
+                    </p>
+                  ) : null;
+                })()}
+              </div>
+
+              <form onSubmit={handleReading} className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <Thermometer className="w-4 h-4 text-[#f59e0b]" />
+                  <h3 className="text-sm font-medium text-[#f7f8f8]">Log a temperature reading</h3>
+                </div>
+                {error && (
+                  <div className="p-3 rounded bg-[#f43f5e]/10 border border-[#f43f5e]/20 text-sm text-[#f43f5e]">
+                    {error}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label className="text-xs font-medium text-[#8a8f98] uppercase">Checkpoint</label>
+                    <input
+                      value={checkpoint}
+                      onChange={(e) => setCheckpoint(e.target.value)}
+                      placeholder="e.g. Sinnar toll plaza"
+                      className={inputClass}
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-xs font-medium text-[#8a8f98] uppercase">Temperature (°C)</label>
+                    <input
+                      type="number"
+                      step="0.1"
+                      value={temperature}
+                      onChange={(e) => setTemperature(e.target.value)}
+                      className={inputClass}
+                    />
+                  </div>
+                </div>
+                <p className="text-xs text-[#62666d]">Cold-chain ceiling is {COLD_CHAIN_MAX_C}°C. Readings above it are flagged.</p>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full bg-[#f59e0b] hover:bg-[#d98b09] disabled:bg-[#2e3035] text-[#1a1206] font-semibold py-3 rounded-lg transition-colors flex items-center justify-center gap-2"
+                >
+                  {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Thermometer className="w-4 h-4" />}
+                  Log Reading
+                </button>
+              </form>
+
+              <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
+                <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">Readings on this trip</h3>
+                {readings.length === 0 ? (
+                  <p className="text-sm text-[#62666d]">No readings yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {readings.map((r) => {
+                      const ok = r.payload.coldChainOk as boolean;
+                      return (
+                        <div
+                          key={r.hash}
+                          className="flex items-center justify-between gap-3 p-3 bg-[#08090a] rounded border border-[#161719]/60"
+                        >
+                          <div>
+                            <p className="text-sm text-[#f7f8f8]">{r.location.name}</p>
+                            <p className="text-xs text-[#62666d]">{formatDate(r.timestamp)}</p>
+                          </div>
+                          <span className={`text-sm font-mono ${ok ? 'text-[#10b981]' : 'text-[#f43f5e]'}`}>
+                            {String(r.payload.temperatureC)}°C
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------- Page: Retail Portal ----------
+function RetailSignIn({ onSignIn }: { onSignIn: (session: RetailSession) => void }) {
+  const [form, setForm] = useState({ storeName: '', storeId: '', receivedBy: '' });
+  const [error, setError] = useState<string | null>(null);
+
+  const inputClass =
+    'w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]';
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!form.storeName.trim() || !form.storeId.trim() || !form.receivedBy.trim()) {
+      setError('Store name, store ID and receiving person are required.');
+      return;
+    }
+    onSignIn({
+      storeName: form.storeName.trim(),
+      storeId: form.storeId.trim(),
+      receivedBy: form.receivedBy.trim(),
+    });
+  };
+
+  return (
+    <div className="max-w-md mx-auto">
+      <div className="flex items-center gap-2 mb-1">
+        <Store className="w-4 h-4 text-[#22d3ee]" />
+        <span className="text-xs font-medium text-[#22d3ee] uppercase tracking-wider">Retail Portal</span>
+      </div>
+      <h1 className="text-2xl font-bold text-[#f7f8f8]">Receive a lot</h1>
+      <p className="text-[#8a8f98] mb-6">Confirming receipt closes the journey and publishes the consumer QR.</p>
+
+      <form onSubmit={handleSubmit} className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-4">
+        {error && (
+          <div className="p-3 rounded bg-[#f43f5e]/10 border border-[#f43f5e]/20 text-sm text-[#f43f5e]">{error}</div>
+        )}
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Store Name</label>
+          <input
+            value={form.storeName}
+            onChange={(e) => setForm({ ...form, storeName: e.target.value })}
+            placeholder="e.g. FreshMart Andheri"
+            className={inputClass}
+          />
+        </div>
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Store ID</label>
+          <input
+            value={form.storeId}
+            onChange={(e) => setForm({ ...form, storeId: e.target.value })}
+            placeholder="e.g. FM-MUM-018"
+            className={inputClass}
+          />
+        </div>
+        <div className="space-y-2">
+          <label className="text-xs font-medium text-[#8a8f98] uppercase">Receiving Person</label>
+          <input
+            value={form.receivedBy}
+            onChange={(e) => setForm({ ...form, receivedBy: e.target.value })}
+            placeholder="e.g. Priya Nair"
+            className={inputClass}
+          />
+        </div>
+        <button
+          type="submit"
+          className="w-full bg-[#5e6ad2] hover:bg-[#4a56b8] text-white font-semibold py-3 rounded-lg transition-colors flex items-center justify-center gap-2"
+        >
+          <Store className="w-4 h-4" />
+          Sign in
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function RetailPortal({
+  batches,
+  onUpdated,
+}: {
+  batches: BatchPassport[];
+  onUpdated: (passport: BatchPassport) => void;
+}) {
+  const [session, setSession] = useState<RetailSession | null>(() => loadSession<RetailSession>(RETAIL_KEY));
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [temperature, setTemperature] = useState('5');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [flash, setFlash] = useState<BatchPassport | null>(null);
+
+  if (!session) {
+    return (
+      <RetailSignIn
+        onSignIn={(s) => {
+          setSession(s);
+          saveSession(RETAIL_KEY, s);
+        }}
+      />
+    );
+  }
+
+  const incoming = batches.filter((b) => getBatchStatus(b) === 'IN_TRANSIT');
+  const delivered = batches.filter((b) => getBatchStatus(b) === 'DELIVERED');
+  const selected = incoming.find((b) => b.batchId === selectedId) ?? null;
+
+  const inputClass =
+    'w-full bg-[#08090a] border border-[#232529] rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:ring-2 focus:ring-[#5e6ad2]';
+
+  const signOut = () => {
+    setSession(null);
+    saveSession(RETAIL_KEY, null);
+    setSelectedId(null);
+  };
+
+  const handleReceipt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selected) return;
+    setError(null);
+    setBusy(true);
+    try {
+      const updated = await recordRetailReceipt(selected, {
+        storeName: session.storeName,
+        storeId: session.storeId,
+        receivedBy: session.receivedBy,
+        temperatureC: temperature === '' ? undefined : Number(temperature),
+      });
+      onUpdated(updated);
+      setFlash(updated);
+      setSelectedId(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to confirm the receipt.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="max-w-7xl mx-auto space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2 mb-1">
+            <Store className="w-4 h-4 text-[#22d3ee]" />
+            <span className="text-xs font-medium text-[#22d3ee] uppercase tracking-wider">Retail Portal</span>
+          </div>
+          <h1 className="text-2xl font-bold text-[#f7f8f8]">Goods In</h1>
+          <p className="text-[#8a8f98]">Confirm arrival, then publish the consumer-facing QR label.</p>
+        </div>
+        <div className="flex items-center gap-3 bg-[#0f1011] border border-[#232529] rounded-xl px-4 py-3">
+          <div className="w-9 h-9 rounded-full bg-[#22d3ee]/10 border border-[#22d3ee]/30 flex items-center justify-center text-[#22d3ee] text-sm font-bold">
+            {session.storeName.charAt(0).toUpperCase()}
+          </div>
+          <div className="text-sm">
+            <p className="text-[#f7f8f8] font-medium">{session.storeName}</p>
+            <p className="text-xs text-[#62666d]">
+              {session.storeId} · {session.receivedBy}
+            </p>
+          </div>
+          <button
+            onClick={signOut}
+            title="Sign out"
+            className="ml-2 p-2 rounded-lg text-[#8a8f98] hover:bg-[#161719] hover:text-white"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {flash && (
+        <div className="flex flex-wrap items-start justify-between gap-3 bg-[#06b6d4]/5 border border-[#06b6d4]/30 rounded-xl p-5">
+          <div className="flex items-start gap-3">
+            <CheckCircle2 className="w-5 h-5 text-[#22d3ee] mt-0.5" />
+            <div>
+              <p className="font-medium text-[#f7f8f8]">Receipt confirmed — journey closed</p>
+              <p className="text-sm text-[#8a8f98]">
+                {flash.batchId} now has {flash.blocks.length} blocks. The consumer QR resolves to the full record.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <a
+              href="#qr-codes"
+              className="text-xs text-[#04120c] px-3 py-1.5 rounded-lg bg-[#22d3ee] hover:bg-[#0fb6cf] font-medium"
+            >
+              Publish consumer QR
+            </a>
+            <button onClick={() => setFlash(null)} className="text-xs text-[#8a8f98] hover:text-white">
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="flex flex-col lg:flex-row gap-6">
+        <div className="lg:w-80 flex-shrink-0 space-y-6">
+          <div>
+            <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">Incoming</h3>
+            <div className="space-y-2">
+              {incoming.map((b) => (
+                <button
+                  key={b.batchId}
+                  onClick={() => setSelectedId(b.batchId)}
+                  className={`w-full text-left p-3 rounded-lg border transition-colors ${
+                    selectedId === b.batchId
+                      ? 'bg-[#161719] border-[#5e6ad2]'
+                      : 'bg-[#0f1011] border-[#232529] hover:border-[#3a3d44]'
+                  }`}
+                >
+                  <p className="text-sm font-mono text-[#f7f8f8]">{b.batchId}</p>
+                  <p className="text-xs text-[#62666d]">
+                    {b.crop} · {b.weightKg} kg
+                  </p>
+                </button>
+              ))}
+              {incoming.length === 0 && (
+                <div className="p-4 rounded-lg bg-[#0f1011] border border-[#232529] text-sm text-[#62666d]">
+                  No trucks inbound.
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">On the shelf</h3>
+            <div className="space-y-2">
+              {delivered.map((b) => (
+                <a
+                  key={b.batchId}
+                  href={`#passport/${encodeURIComponent(b.batchId)}`}
+                  className="block p-3 rounded-lg bg-[#0f1011] border border-[#232529] hover:border-[#3a3d44]"
+                >
+                  <p className="text-sm font-mono text-[#f7f8f8]">{b.batchId}</p>
+                  <p className="text-xs text-[#62666d]">{b.blocks.length} blocks · scan-ready</p>
+                </a>
+              ))}
+              {delivered.length === 0 && (
+                <div className="p-4 rounded-lg bg-[#0f1011] border border-[#232529] text-sm text-[#62666d]">
+                  Nothing on the shelf yet.
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 min-w-0">
+          {!selected ? (
+            <div className="flex flex-col items-center justify-center h-96 bg-[#0f1011] rounded-xl border border-[#232529] text-center px-6">
+              <Store className="w-12 h-12 text-[#232529] mb-3" />
+              <p className="text-[#62666d]">Select an inbound lot to confirm its receipt.</p>
+            </div>
+          ) : (
+            <form onSubmit={handleReceipt} className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-4">
+              <div>
+                <h2 className="text-lg font-bold text-[#f7f8f8]">{selected.batchId}</h2>
+                <p className="text-sm text-[#8a8f98]">
+                  {selected.crop} · {selected.weightKg} kg · {selected.apmcVerification?.finalGrade}
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
+                {(() => {
+                  const pickup = findStageBlock(selected, 'DRIVER_HANDOFF');
+                  const readings = selected.blocks.filter((b) => b.stage === 'TRANSIT_TELEMETRY');
+                  const breaches = readings.filter((b) => b.payload.coldChainOk === false).length;
+                  return (
+                    <>
+                      <div className="p-3 rounded bg-[#08090a] border border-[#161719]">
+                        <p className="text-xs text-[#62666d] uppercase">Driver</p>
+                        <p className="text-[#f7f8f8]">
+                          {pickup ? String(pickup.payload.driverName) : '—'}
+                        </p>
+                      </div>
+                      <div className="p-3 rounded bg-[#08090a] border border-[#161719]">
+                        <p className="text-xs text-[#62666d] uppercase">Temperature Readings</p>
+                        <p className={breaches > 0 ? 'text-[#f43f5e]' : 'text-[#10b981]'}>
+                          {readings.length} logged · {breaches} breach{breaches === 1 ? '' : 'es'}
+                        </p>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+
+              {error && (
+                <div className="p-3 rounded bg-[#f43f5e]/10 border border-[#f43f5e]/20 text-sm text-[#f43f5e]">
+                  {error}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <label className="text-xs font-medium text-[#8a8f98] uppercase">Arrival Temperature (°C)</label>
+                <input
+                  type="number"
+                  step="0.1"
+                  value={temperature}
+                  onChange={(e) => setTemperature(e.target.value)}
+                  className={inputClass}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full bg-[#22d3ee] hover:bg-[#0fb6cf] disabled:bg-[#2e3035] text-[#04120c] font-semibold py-3 rounded-lg transition-colors flex items-center justify-center gap-2"
+              >
+                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Store className="w-4 h-4" />}
+                Confirm Receipt
+              </button>
+            </form>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -961,35 +1918,95 @@ function PassportView({ batchId, batches }: { batchId: string; batches: BatchPas
 
   const verified = isApmcVerified(batch);
   const v = batch.apmcVerification;
+  const status = getBatchStatus(batch);
+
+  const statusCopy: Record<BatchStatus, string> = {
+    CREATED: 'The farmer has registered this lot. It has not left the farm yet — the grade below is only the farmer’s declaration.',
+    COLLECTED: 'An APMC collection agent has taken custody of this lot. It is waiting for inspection.',
+    CERTIFIED: 'A licensed APMC inspector physically inspected this lot and signed the grade into the hash chain.',
+    IN_TRANSIT: 'The certified lot is on the road. Each temperature reading is appended as the truck moves.',
+    DELIVERED: 'The retailer has confirmed receipt. The journey is closed and every handoff is on the chain.',
+  };
+
+  const heroClass: Record<BatchStatus, string> = {
+    CREATED: 'bg-[#62666d]/5 border-[#62666d]/30',
+    COLLECTED: 'bg-[#5e6ad2]/5 border-[#5e6ad2]/30',
+    CERTIFIED: 'bg-[#10b981]/5 border-[#10b981]/30',
+    IN_TRANSIT: 'bg-[#f59e0b]/5 border-[#f59e0b]/30',
+    DELIVERED: 'bg-[#06b6d4]/5 border-[#06b6d4]/30',
+  };
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-[#f7f8f8]">Batch Passport</h1>
+        <h1 className="text-2xl font-bold text-[#f7f8f8]">Lot Passport</h1>
         <p className="font-mono text-sm text-[#8a8f98]">{batch.batchId}</p>
       </div>
 
-      <div
-        className={`rounded-xl border p-6 ${
-          verified ? 'bg-[#10b981]/5 border-[#10b981]/30' : 'bg-[#f59e0b]/5 border-[#f59e0b]/30'
-        }`}
-      >
-        <div className="flex items-center gap-3 mb-2">
-          {verified ? (
-            <ShieldCheck className="w-6 h-6 text-[#10b981]" />
-          ) : (
-            <AlertCircle className="w-6 h-6 text-[#f59e0b]" />
-          )}
-          <h2 className={`text-lg font-bold ${verified ? 'text-[#10b981]' : 'text-[#f59e0b]'}`}>
-            {verified ? 'APMC VERIFIED' : 'AWAITING APMC VERIFICATION'}
-          </h2>
+      <div className={`rounded-xl border p-6 ${heroClass[status]}`}>
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-2">
+          <div className="flex items-center gap-3">
+            {status === 'DELIVERED' ? (
+              <CheckCircle2 className="w-6 h-6 text-[#22d3ee]" />
+            ) : status === 'CREATED' ? (
+              <AlertCircle className="w-6 h-6 text-[#8a8f98]" />
+            ) : (
+              <ShieldCheck className="w-6 h-6 text-[#10b981]" />
+            )}
+            <h2 className="text-lg font-bold text-[#f7f8f8]">Lot Status</h2>
+            <BatchStatusPill status={status} />
+          </div>
+          <span className="text-xs text-[#62666d]">{batch.blocks.length} blocks on chain</span>
         </div>
-        <p className="text-sm text-[#8a8f98]">
-          {verified
-            ? 'This batch was physically inspected and signed by a licensed APMC inspector. Certification details are below and locked into the hash chain.'
-            : 'This batch has not been inspected by an APMC inspector yet. Treat the farmer-declared grade as unverified.'}
-        </p>
+        <p className="text-sm text-[#8a8f98]">{statusCopy[status]}</p>
       </div>
+
+      {(() => {
+        const steps: { label: string; done: boolean; active: boolean }[] = [
+          { label: 'Farm', done: true, active: status === 'CREATED' },
+          { label: 'Collected', done: status !== 'CREATED', active: status === 'COLLECTED' },
+          {
+            label: 'Certified',
+            done: status === 'CERTIFIED' || status === 'IN_TRANSIT' || status === 'DELIVERED',
+            active: status === 'CERTIFIED',
+          },
+          { label: 'In Transit', done: status === 'DELIVERED', active: status === 'IN_TRANSIT' },
+          { label: 'Delivered', done: status === 'DELIVERED', active: status === 'DELIVERED' },
+        ];
+        return (
+          <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-5">
+            <div className="flex items-center">
+              {steps.map((step, i) => (
+                <div key={step.label} className="flex items-center flex-1 last:flex-none">
+                  <div className="flex flex-col items-center gap-1.5">
+                    <div
+                      className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold border ${
+                        step.done
+                          ? 'bg-[#10b981]/15 border-[#10b981] text-[#10b981]'
+                          : step.active
+                            ? 'bg-[#5e6ad2]/15 border-[#5e6ad2] text-[#8b95e8]'
+                            : 'bg-[#08090a] border-[#232529] text-[#4a4f57]'
+                      }`}
+                    >
+                      {step.done ? <CheckCircle2 className="w-4 h-4" /> : i + 1}
+                    </div>
+                    <span
+                      className={`text-[10px] uppercase tracking-wide ${
+                        step.done || step.active ? 'text-[#f7f8f8]' : 'text-[#4a4f57]'
+                      }`}
+                    >
+                      {step.label}
+                    </span>
+                  </div>
+                  {i < steps.length - 1 && (
+                    <div className={`h-0.5 flex-1 mx-1 mb-4 ${step.done ? 'bg-[#10b981]/50' : 'bg-[#232529]'}`} />
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      })()}
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-5">
@@ -1091,20 +2108,67 @@ function PassportView({ batchId, batches }: { batchId: string; batches: BatchPas
       <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
         <h3 className="text-sm font-semibold text-[#f7f8f8] mb-4">Provenance Chain</h3>
         <div className="space-y-3">
-          {batch.blocks.map((block) => (
-            <div key={block.index} className="p-3 rounded bg-[#08090a] border border-[#161719]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-bold uppercase text-[#f7f8f8]">{block.stage.replace(/_/g, ' ')}</span>
-                <span className="text-xs text-[#62666d]">{formatDate(block.timestamp)}</span>
+          {batch.blocks.map((block) => {
+            const details = describeBlock(block);
+            return (
+              <div key={block.index} className="p-3 rounded bg-[#08090a] border border-[#161719]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold uppercase text-[#f7f8f8]">
+                    {block.index} · {block.stage.replace(/_/g, ' ')}
+                  </span>
+                  <span className="text-xs text-[#62666d]">{formatDate(block.timestamp)}</span>
+                </div>
+                <p className="text-sm text-[#8a8f98] mt-1">
+                  Actor: <span className="text-[#f7f8f8]">{block.actor}</span>
+                </p>
+                {details.length > 0 && (
+                  <ul className="mt-1 space-y-0.5">
+                    {details.map((line) => (
+                      <li key={line} className="text-xs text-[#8a8f98]">
+                        {line}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <p className="font-mono text-[10px] text-[#4a56b8] truncate mt-1">{block.hash}</p>
               </div>
-              <p className="text-sm text-[#8a8f98] mt-1">Actor: <span className="text-[#f7f8f8]">{block.actor}</span></p>
-              <p className="font-mono text-[10px] text-[#4a56b8] truncate mt-1">{block.hash}</p>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
     </div>
   );
+}
+
+function describeBlock(block: ProvenanceBlock): string[] {
+  const p = block.payload as Record<string, any>;
+  switch (block.stage) {
+    case 'FARM_HARVEST':
+      return [
+        `${p.crop}${p.variety ? ` · ${p.variety}` : ''} · ${p.weightKg} kg`,
+        `Farmer-declared grade: ${p.farmerDeclaredGrade}`,
+      ];
+    case 'APMC_COLLECTION':
+      return [
+        `Custody accepted: ${p.weightAcceptedKg} kg`,
+        `Collector ID: ${p.collectorId}`,
+      ];
+    case 'APMC_INSPECTION':
+      return [`Certified grade: ${p.finalGrade}`, `Certification ID: ${p.certificationId}`];
+    case 'DRIVER_HANDOFF':
+      return [
+        `Driver: ${p.driverName} · ${p.vehicleNumber}`,
+        `Route: ${p.route} → ${p.destination}`,
+      ];
+    case 'TRANSIT_TELEMETRY':
+      return [
+        `${p.temperatureC}°C · ${p.coldChainOk ? 'within cold chain' : 'COLD-CHAIN BREACH'}`,
+      ];
+    case 'RETAIL_SHELF':
+      return [`${p.storeName} · received by ${p.receivedBy}`];
+    default:
+      return [];
+  }
 }
 
 // ---------- Page: VerifyPassport ----------
@@ -1183,7 +2247,7 @@ function VerifyPassport({ batches }: { batches: BatchPassport[] }) {
                   </p>
                 </div>
                 <div className="flex items-center gap-3">
-                  <StatusPill verified={isApmcVerified(b)} />
+                  <BatchStatusPill status={getBatchStatus(b)} />
                   <span className="text-xs font-mono text-[#8a8f98]">{b.blocks.length} blocks</span>
                   <ArrowRight className="w-4 h-4 text-[#62666d]" />
                 </div>
@@ -1203,6 +2267,7 @@ function SupplyChain({ batches }: { batches: BatchPassport[] }) {
 
   const stageColors: Record<string, string> = {
     FARM_HARVEST: '#10b981',
+    APMC_COLLECTION: '#5e6ad2',
     APMC_INSPECTION: '#8b5cf6',
     DRIVER_HANDOFF: '#3b82f6',
     TRANSIT_TELEMETRY: '#f59e0b',
@@ -1220,7 +2285,7 @@ function SupplyChain({ batches }: { batches: BatchPassport[] }) {
 
       <div className="flex gap-4">
         <div className="w-80 flex-shrink-0">
-          <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">Select Batch</h3>
+          <h3 className="text-sm font-medium text-[#8a8f98] uppercase mb-3">Select Lot</h3>
           <div className="space-y-2 max-h-[500px] overflow-y-auto">
             {batches.map((b) => (
               <div
@@ -1245,7 +2310,7 @@ function SupplyChain({ batches }: { batches: BatchPassport[] }) {
           {!selectedBatch ? (
             <div className="flex flex-col items-center justify-center h-96 bg-[#0f1011] rounded-xl border border-[#232529]">
               <Package className="w-12 h-12 text-[#232529] mb-3" />
-              <p className="text-[#62666d]">Select a batch to view its supply chain timeline</p>
+              <p className="text-[#62666d]">Select a lot to view its supply chain timeline</p>
             </div>
           ) : (
             <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
@@ -1256,7 +2321,7 @@ function SupplyChain({ batches }: { batches: BatchPassport[] }) {
                 <span className="text-xs text-[#62666d]">
                   · {selectedBatch.crop} · {selectedBatch.initialGrade}
                 </span>
-                <StatusPill verified={isApmcVerified(selectedBatch)} />
+                <BatchStatusPill status={getBatchStatus(selectedBatch)} />
               </div>
 
               <div className="relative">
@@ -1282,6 +2347,11 @@ function SupplyChain({ batches }: { batches: BatchPassport[] }) {
                         <p className="text-[#8a8f98]">
                           Location: <span className="text-[#f7f8f8]">{block.location.name}</span>
                         </p>
+                        {describeBlock(block).map((line) => (
+                          <p key={line} className="text-[#8a8f98]">
+                            {line}
+                          </p>
+                        ))}
                         <p className="text-[#8a8f98]">
                           Hash:{' '}
                           <span className="font-mono text-xs text-[#4a56b8] truncate max-w-xs inline-block align-bottom">
@@ -1587,8 +2657,11 @@ function QRCodes({ batches }: { batches: BatchPassport[] }) {
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div>
-        <h1 className="text-2xl font-bold text-[#f7f8f8]">QR Code Provenance</h1>
-        <p className="text-[#8a8f98]">One QR per batch. It points at the live passport, so the status updates itself.</p>
+        <h1 className="text-2xl font-bold text-[#f7f8f8]">Lot QR Labels</h1>
+        <p className="text-[#8a8f98]">
+          One label per lot, printed at the farm. It points at the live passport, so every later handoff shows up behind
+          the same code.
+        </p>
       </div>
 
       <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6 space-y-6">
@@ -1599,10 +2672,10 @@ function QRCodes({ batches }: { batches: BatchPassport[] }) {
             </div>
             <div className="flex-1 min-w-0">
               <div className="mb-3">
-                <StatusPill verified={isApmcVerified(liveBatch)} />
+                <BatchStatusPill status={getBatchStatus(liveBatch)} />
               </div>
               <div className="flex items-center gap-2 mb-2">
-                <span className="text-sm text-[#62666d]">Batch ID:</span>
+                <span className="text-sm text-[#62666d]">Lot ID:</span>
                 <span className="font-mono text-[#f7f8f8]">{liveBatch.batchId}</span>
               </div>
               <div className="flex items-center gap-2 mb-2">
@@ -1661,7 +2734,7 @@ function QRCodes({ batches }: { batches: BatchPassport[] }) {
                 >
                   <div className="flex items-center justify-between gap-2 mb-2">
                     <span className="font-mono text-sm text-[#f7f8f8] truncate">{b.batchId}</span>
-                    <StatusPill verified={isApmcVerified(b)} />
+                    <BatchStatusPill status={getBatchStatus(b)} />
                   </div>
                   <p className="text-xs text-[#62666d]">{b.crop}</p>
                   <p className="text-xs text-[#8a8f98]">
@@ -1677,20 +2750,29 @@ function QRCodes({ batches }: { batches: BatchPassport[] }) {
           <h3 className="text-lg font-semibold text-[#f7f8f8] mb-3">Who fills what</h3>
           <ol className="space-y-2 text-sm text-[#8a8f98]">
             <li>
-              <strong className="text-[#f7f8f8]">1. Farmer</strong> registers the harvest and prints the QR label. No inspector details are asked for.
+              <strong className="text-[#f7f8f8]">1. Farmer</strong> registers the lot and prints the QR label. The label
+              carries only the lot ID and the passport URL — no inspector details, no status claim.
             </li>
             <li>
-              <strong className="text-[#f7f8f8]">2. APMC inspector</strong> signs in to their own portal, inspects the produce, and signs the certification block.
+              <strong className="text-[#f7f8f8]">2. APMC agent</strong> scans the same label, registers custody, and the
+              inspector signs the certification block.
             </li>
             <li>
-              <strong className="text-[#f7f8f8]">3. The same QR</strong> now resolves to VERIFIED. Nothing is reprinted.
+              <strong className="text-[#f7f8f8]">3. Driver</strong> scans the same label, starts the trip, and logs
+              temperature readings at each checkpoint.
             </li>
             <li>
-              <strong className="text-[#f7f8f8]">4. Driver / buyer</strong> scans it and sees the inspector, certification ID, market and certified grade.
+              <strong className="text-[#f7f8f8]">4. Retailer</strong> scans it again and confirms receipt, closing the
+              journey.
+            </li>
+            <li>
+              <strong className="text-[#f7f8f8]">5. Consumer</strong> scans the same printed label and reads the whole
+              chain: farmer, inspector, driver, temperatures, receipt.
             </li>
           </ol>
           <p className="mt-4 text-xs text-[#62666d]">
-            The QR encodes only the batch passport URL, never a frozen snapshot — so it can never show stale certification data.
+            The QR encodes only the lot passport URL, never a frozen snapshot. The sticker is printed once; everything
+            else is appended behind that link.
           </p>
         </div>
       </div>
@@ -1729,6 +2811,8 @@ export default function App() {
     setBatches((prev) => prev.map((b) => (b.batchId === passport.batchId ? passport : b)));
   };
 
+  const handleLotUpdated = handleCertified;
+
   const handleInspectorSignIn = (session: InspectorSession) => {
     setInspector(session);
     try {
@@ -1763,9 +2847,11 @@ export default function App() {
             inspector={inspector}
             onSignIn={handleInspectorSignIn}
             onSignOut={handleInspectorSignOut}
-            onCertified={handleCertified}
+            onUpdated={handleLotUpdated}
           />
         ) : null}
+        {currentPath === '#driver' ? <DriverPortal batches={batches} onUpdated={handleLotUpdated} /> : null}
+        {currentPath === '#retail' ? <RetailPortal batches={batches} onUpdated={handleLotUpdated} /> : null}
         {currentPath === '#verify-passport' ? <VerifyPassport batches={batches} /> : null}
         {passportBatchId ? <PassportView batchId={passportBatchId} batches={batches} /> : null}
         {currentPath === '#supply-chain' ? <SupplyChain batches={batches} /> : null}

@@ -2,7 +2,12 @@ import {
   sha256,
   createGenesisBatch,
   appendBlock,
+  recordApmcCollection,
   recordApmcInspection,
+  recordDriverHandoff,
+  recordTransitTelemetry,
+  recordRetailReceipt,
+  getBatchStatus,
   verifyHashChainIntegrity,
   isApmcVerified,
 } from '../lib/cryptoChain';
@@ -265,14 +270,34 @@ describe('recordApmcInspection', () => {
       farmCoords: [19.9975, 73.7898],
     });
 
+  const collectedBatch = async () =>
+    recordApmcCollection(await baseBatch(), {
+      collectorName: 'Sunil Deshmukh',
+      collectorId: 'APMC-MH-2024-12345',
+      market: 'Nashik APMC, Pimpalgaon',
+      weightAcceptedKg: 500,
+    });
+
   it('starts life unverified', async () => {
     const passport = await baseBatch();
     expect(isApmcVerified(passport)).toBe(false);
     expect(passport.apmcVerification).toBeUndefined();
+    expect(getBatchStatus(passport)).toBe('CREATED');
+  });
+
+  it('refuses to certify a lot that has not been collected', async () => {
+    await expect(
+      recordApmcInspection(await baseBatch(), {
+        inspectorName: 'Sunil Deshmukh',
+        certificationId: 'APMC-MH-2024-12345',
+        market: 'Nashik APMC',
+        finalGrade: 'Grade A',
+      })
+    ).rejects.toThrow('requires the lot to be Collected');
   });
 
   it('appends an APMC_INSPECTION block signed by the inspector', async () => {
-    const passport = await baseBatch();
+    const passport = await collectedBatch();
     const verified = await recordApmcInspection(passport, {
       inspectorName: 'Sunil Deshmukh',
       certificationId: 'APMC-MH-2024-12345',
@@ -282,24 +307,25 @@ describe('recordApmcInspection', () => {
     });
 
     expect(isApmcVerified(verified)).toBe(true);
-    expect(verified.blocks).toHaveLength(2);
-    expect(verified.blocks[1].stage).toBe('APMC_INSPECTION');
-    expect(verified.blocks[1].actor).toBe('Sunil Deshmukh (APMC Inspector)');
-    expect(verified.blocks[1].payload.certificationId).toBe('APMC-MH-2024-12345');
-    expect(verified.blocks[1].payload.finalGrade).toBe('Grade B');
+    expect(verified.blocks).toHaveLength(3);
+    expect(verified.blocks[2].stage).toBe('APMC_INSPECTION');
+    expect(verified.blocks[2].actor).toBe('Sunil Deshmukh (APMC Inspector)');
+    expect(verified.blocks[2].payload.certificationId).toBe('APMC-MH-2024-12345');
+    expect(verified.blocks[2].payload.finalGrade).toBe('Grade B');
     expect(verified.apmcVerification).toMatchObject({
       inspectorName: 'Sunil Deshmukh',
       certificationId: 'APMC-MH-2024-12345',
       market: 'Nashik APMC, Pimpalgaon',
       finalGrade: 'Grade B',
       notes: 'Minor surface bruising',
-      blockIndex: 1,
+      blockIndex: 2,
     });
-    expect(verified.apmcVerification?.blockHash).toBe(verified.blocks[1].hash);
+    expect(verified.apmcVerification?.blockHash).toBe(verified.blocks[2].hash);
+    expect(getBatchStatus(verified)).toBe('CERTIFIED');
   });
 
   it('keeps the chain valid after certification', async () => {
-    const verified = await recordApmcInspection(await baseBatch(), {
+    const verified = await recordApmcInspection(await collectedBatch(), {
       inspectorName: 'Sunil Deshmukh',
       certificationId: 'APMC-MH-2024-12345',
       market: 'Nashik APMC',
@@ -311,7 +337,7 @@ describe('recordApmcInspection', () => {
   });
 
   it('rejects a second certification of the same batch', async () => {
-    const verified = await recordApmcInspection(await baseBatch(), {
+    const verified = await recordApmcInspection(await collectedBatch(), {
       inspectorName: 'Sunil Deshmukh',
       certificationId: 'APMC-MH-2024-12345',
       market: 'Nashik APMC',
@@ -330,11 +356,142 @@ describe('recordApmcInspection', () => {
 
   it('requires inspector identity fields', async () => {
     await expect(
-      recordApmcInspection(await baseBatch(), {
+      recordApmcInspection(await collectedBatch(), {
         inspectorName: '   ',
         certificationId: 'APMC-MH-2024-12345',
         market: 'Nashik APMC',
         finalGrade: 'Grade A',
+      })
+    ).rejects.toThrow('required');
+  });
+});
+
+describe('Farm-to-fork pipeline', () => {
+  const createLot = () =>
+    createGenesisBatch({
+      batchId: 'BATCH-PIPE-001',
+      crop: 'Mangoes',
+      variety: 'Alphonso',
+      weightKg: 50,
+      initialGrade: 'Grade A',
+      farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-22222',
+      farmLocationName: 'Pimpalgaon, Nashik',
+      farmCoords: [20.1667, 73.9833],
+    });
+
+  const collect = (lot: Awaited<ReturnType<typeof createLot>>) =>
+    recordApmcCollection(lot, {
+      collectorName: 'Sunil Deshmukh',
+      collectorId: 'APMC-MH-2024-12345',
+      market: 'Nashik APMC',
+      weightAcceptedKg: 49.5,
+    });
+
+  const certify = (lot: Awaited<ReturnType<typeof createLot>>) =>
+    recordApmcInspection(lot, {
+      inspectorName: 'Sunil Deshmukh',
+      certificationId: 'APMC-MH-2024-12345',
+      market: 'Nashik APMC',
+      finalGrade: 'Grade A',
+    });
+
+  const pickup = (lot: Awaited<ReturnType<typeof createLot>>) =>
+    recordDriverHandoff(lot, {
+      driverName: 'Imran Shaikh',
+      vehicleNumber: 'MH-15-GQ-4471',
+      transporter: 'Sahyadri Cold Logistics',
+      route: 'Nashik to Mumbai via NH-60',
+      destination: 'FreshMart DC, Bhiwandi',
+    });
+
+  it('walks one lot ID through all six stages', async () => {
+    let lot = await createLot();
+    expect(getBatchStatus(lot)).toBe('CREATED');
+    const lotId = lot.batchId;
+
+    lot = await collect(lot);
+    expect(getBatchStatus(lot)).toBe('COLLECTED');
+
+    lot = await certify(lot);
+    expect(getBatchStatus(lot)).toBe('CERTIFIED');
+
+    lot = await pickup(lot);
+    expect(getBatchStatus(lot)).toBe('IN_TRANSIT');
+
+    lot = await recordTransitTelemetry(lot, { temperatureC: 4, locationName: 'Sinnar toll plaza' });
+    lot = await recordTransitTelemetry(lot, { temperatureC: 12, locationName: 'Bhiwandi bypass' });
+    expect(getBatchStatus(lot)).toBe('IN_TRANSIT');
+
+    lot = await recordRetailReceipt(lot, {
+      storeName: 'FreshMart Andheri',
+      storeId: 'FM-MUM-018',
+      receivedBy: 'Priya Nair',
+      temperatureC: 5,
+    });
+    expect(getBatchStatus(lot)).toBe('DELIVERED');
+
+    // The identity never changes; only the record grows.
+    expect(lot.batchId).toBe(lotId);
+    expect(lot.blocks).toHaveLength(7);
+    expect(lot.blocks.map((b) => b.stage)).toEqual([
+      'FARM_HARVEST',
+      'APMC_COLLECTION',
+      'APMC_INSPECTION',
+      'DRIVER_HANDOFF',
+      'TRANSIT_TELEMETRY',
+      'TRANSIT_TELEMETRY',
+      'RETAIL_SHELF',
+    ]);
+
+    const integrity = await verifyHashChainIntegrity(lot);
+    expect(integrity.isValid).toBe(true);
+  });
+
+  it('flags a temperature reading above the cold-chain ceiling', async () => {
+    let lot = await pickup(await certify(await collect(await createLot())));
+    lot = await recordTransitTelemetry(lot, { temperatureC: 12, locationName: 'Bhiwandi bypass' });
+
+    const reading = lot.blocks[lot.blocks.length - 1];
+    expect(reading.payload.coldChainOk).toBe(false);
+  });
+
+  it('refuses to skip a stage', async () => {
+    const lot = await createLot();
+
+    await expect(
+      recordDriverHandoff(lot, {
+        driverName: 'Imran Shaikh',
+        vehicleNumber: 'MH-15-GQ-4471',
+        transporter: 'Sahyadri Cold Logistics',
+        route: 'Nashik to Mumbai',
+        destination: 'FreshMart DC',
+      })
+    ).rejects.toThrow('requires the lot to be Certified');
+
+    await expect(
+      recordTransitTelemetry(lot, { temperatureC: 4, locationName: 'Sinnar toll' })
+    ).rejects.toThrow('requires the lot to be In Transit');
+
+    await expect(
+      recordRetailReceipt(lot, { storeName: 'FreshMart', storeId: 'FM-01', receivedBy: 'Priya' })
+    ).rejects.toThrow('requires the lot to be In Transit');
+  });
+
+  it('refuses to collect the same lot twice', async () => {
+    const collected = await collect(await createLot());
+    await expect(collect(collected)).rejects.toThrow('requires the lot to be Created');
+  });
+
+  it('requires the transport fields', async () => {
+    const certified = await certify(await collect(await createLot()));
+    await expect(
+      recordDriverHandoff(certified, {
+        driverName: '   ',
+        vehicleNumber: 'MH-15-GQ-4471',
+        transporter: 'Sahyadri Cold Logistics',
+        route: 'Nashik to Mumbai',
+        destination: 'FreshMart DC',
       })
     ).rejects.toThrow('required');
   });

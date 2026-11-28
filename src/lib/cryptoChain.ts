@@ -28,10 +28,20 @@ export async function sha256(message: string): Promise<string> {
   return `0x${hex}${hex}${hex}${hex}${hex}${hex}${hex}${hex}`.slice(0, 66);
 }
 
+export type BatchStage =
+  | 'FARM_HARVEST'
+  | 'APMC_COLLECTION'
+  | 'APMC_INSPECTION'
+  | 'DRIVER_HANDOFF'
+  | 'TRANSIT_TELEMETRY'
+  | 'EMERGENCY_RESCUE'
+  | 'MANDI_DELIVERY'
+  | 'RETAIL_SHELF';
+
 export interface ProvenanceBlock {
   index: number;
   timestamp: string;
-  stage: 'FARM_HARVEST' | 'APMC_INSPECTION' | 'DRIVER_HANDOFF' | 'TRANSIT_TELEMETRY' | 'EMERGENCY_RESCUE' | 'MANDI_DELIVERY' | 'RETAIL_SHELF';
+  stage: BatchStage;
   actor: string;
   location: {
     name: string;
@@ -79,6 +89,47 @@ export interface BatchPassport {
 
 export function isApmcVerified(passport: BatchPassport): boolean {
   return Boolean(passport.apmcVerification);
+}
+
+/**
+ * The lot's position in the farm-to-fork pipeline.
+ *
+ * The lot ID is created once, at the farm, and never changes. Every later
+ * actor appends an event to the same lot; nothing is re-created. Status is
+ * derived from the blocks so it can never drift from the chain itself.
+ */
+export type BatchStatus = 'CREATED' | 'COLLECTED' | 'CERTIFIED' | 'IN_TRANSIT' | 'DELIVERED';
+
+export const STATUS_LABELS: Record<BatchStatus, string> = {
+  CREATED: 'Created',
+  COLLECTED: 'Collected',
+  CERTIFIED: 'Certified',
+  IN_TRANSIT: 'In Transit',
+  DELIVERED: 'Delivered',
+};
+
+/** Cold-chain ceiling used to flag a temperature reading. */
+export const COLD_CHAIN_MAX_C = 8;
+
+export function getBatchStatus(passport: BatchPassport): BatchStatus {
+  const stages = new Set(passport.blocks.map((block) => block.stage));
+  if (stages.has('RETAIL_SHELF')) return 'DELIVERED';
+  if (stages.has('DRIVER_HANDOFF') || stages.has('TRANSIT_TELEMETRY')) return 'IN_TRANSIT';
+  if (stages.has('APMC_INSPECTION')) return 'CERTIFIED';
+  if (stages.has('APMC_COLLECTION')) return 'COLLECTED';
+  return 'CREATED';
+}
+
+export function findStageBlock(passport: BatchPassport, stage: BatchStage): ProvenanceBlock | null {
+  return passport.blocks.find((block) => block.stage === stage) ?? null;
+}
+
+function assertStatus(passport: BatchPassport, allowed: BatchStatus[], action: string): void {
+  const status = getBatchStatus(passport);
+  if (!allowed.includes(status)) {
+    const expected = allowed.map((s) => STATUS_LABELS[s]).join(' or ');
+    throw new Error(`${action} requires the lot to be ${expected}; it is currently ${STATUS_LABELS[status]}`);
+  }
 }
 
 /**
@@ -194,6 +245,7 @@ export async function recordApmcInspection(
   if (passport.apmcVerification) {
     throw new Error(`Batch ${passport.batchId} is already APMC-certified`);
   }
+  assertStatus(passport, ['COLLECTED'], 'Certification');
 
   const trimmed = {
     inspectorName: inspection.inspectorName.trim(),
@@ -242,6 +294,173 @@ export async function recordApmcInspection(
       blockHash: block.hash,
     },
   };
+}
+
+/**
+ * Registers custody transfer from the farmer to the APMC collection agent.
+ * This is the first scan of the lot label — the point where the produce
+ * physically leaves the farm.
+ */
+export async function recordApmcCollection(
+  passport: BatchPassport,
+  collection: {
+    collectorName: string;
+    collectorId: string;
+    market: string;
+    weightAcceptedKg?: number;
+    locationName?: string;
+  }
+): Promise<BatchPassport> {
+  assertStatus(passport, ['CREATED'], 'Collection registration');
+
+  const collectorName = collection.collectorName.trim();
+  const collectorId = collection.collectorId.trim();
+  const market = collection.market.trim();
+
+  if (!collectorName || !collectorId || !market) {
+    throw new Error('Collector name, collector ID and APMC market are required');
+  }
+  if (collection.weightAcceptedKg !== undefined && !(collection.weightAcceptedKg > 0)) {
+    throw new Error('Accepted weight must be greater than zero');
+  }
+
+  const weightAcceptedKg = collection.weightAcceptedKg ?? passport.weightKg;
+
+  return appendBlock(
+    passport,
+    'APMC_COLLECTION',
+    `${collectorName} (APMC Collection Agent)`,
+    {
+      name: collection.locationName?.trim() || market,
+      latitude: passport.farmCoordinates[0],
+      longitude: passport.farmCoordinates[1],
+    },
+    {
+      event: 'CUSTODY_TRANSFER',
+      collectorName,
+      collectorId,
+      apmcMarket: market,
+      farmerDeclaredWeightKg: passport.weightKg,
+      weightAcceptedKg,
+    }
+  );
+}
+
+/**
+ * Driver picks up the certified lot and starts the cold-chain leg.
+ */
+export async function recordDriverHandoff(
+  passport: BatchPassport,
+  trip: {
+    driverName: string;
+    vehicleNumber: string;
+    transporter: string;
+    route: string;
+    destination: string;
+  }
+): Promise<BatchPassport> {
+  assertStatus(passport, ['CERTIFIED'], 'Driver pickup');
+
+  const driverName = trip.driverName.trim();
+  const vehicleNumber = trip.vehicleNumber.trim();
+  const transporter = trip.transporter.trim();
+  const route = trip.route.trim();
+  const destination = trip.destination.trim();
+
+  if (!driverName || !vehicleNumber || !transporter || !route || !destination) {
+    throw new Error('Driver name, vehicle number, transporter, route and destination are required');
+  }
+
+  return appendBlock(
+    passport,
+    'DRIVER_HANDOFF',
+    `${driverName} (Driver · ${transporter})`,
+    { name: route, latitude: passport.farmCoordinates[0], longitude: passport.farmCoordinates[1] },
+    {
+      event: 'PICKUP',
+      driverName,
+      vehicleNumber,
+      transporter,
+      route,
+      destination,
+    }
+  );
+}
+
+/**
+ * A temperature reading taken somewhere along the route. Each reading is its
+ * own block, so a cold-chain break can be pinpointed to a place and a time.
+ */
+export async function recordTransitTelemetry(
+  passport: BatchPassport,
+  reading: {
+    temperatureC: number;
+    locationName: string;
+    note?: string;
+  }
+): Promise<BatchPassport> {
+  assertStatus(passport, ['IN_TRANSIT'], 'Temperature log');
+
+  if (!Number.isFinite(reading.temperatureC)) {
+    throw new Error('A numeric temperature reading is required');
+  }
+  const locationName = reading.locationName.trim();
+  if (!locationName) {
+    throw new Error('A checkpoint location is required');
+  }
+
+  return appendBlock(
+    passport,
+    'TRANSIT_TELEMETRY',
+    `Cold-chain telemetry · ${locationName}`,
+    { name: locationName, latitude: passport.farmCoordinates[0], longitude: passport.farmCoordinates[1] },
+    {
+      event: 'TEMPERATURE_READING',
+      temperatureC: reading.temperatureC,
+      coldChainOk: reading.temperatureC <= COLD_CHAIN_MAX_C,
+      note: reading.note?.trim() || null,
+    }
+  );
+}
+
+/**
+ * The retailer confirms the lot arrived. This closes the journey and is what
+ * the consumer-facing QR label is generated from.
+ */
+export async function recordRetailReceipt(
+  passport: BatchPassport,
+  receipt: {
+    storeName: string;
+    storeId: string;
+    receivedBy: string;
+    temperatureC?: number;
+  }
+): Promise<BatchPassport> {
+  assertStatus(passport, ['IN_TRANSIT'], 'Retail receipt');
+
+  const storeName = receipt.storeName.trim();
+  const storeId = receipt.storeId.trim();
+  const receivedBy = receipt.receivedBy.trim();
+
+  if (!storeName || !storeId || !receivedBy) {
+    throw new Error('Store name, store ID and receiving person are required');
+  }
+
+  return appendBlock(
+    passport,
+    'RETAIL_SHELF',
+    `${storeName} (Retailer)`,
+    { name: storeName, latitude: passport.farmCoordinates[0], longitude: passport.farmCoordinates[1] },
+    {
+      event: 'RETAIL_RECEIPT',
+      storeName,
+      storeId,
+      receivedBy,
+      temperatureC: receipt.temperatureC ?? null,
+      coldChainOk:
+        receipt.temperatureC === undefined ? null : receipt.temperatureC <= COLD_CHAIN_MAX_C,
+    }
+  );
 }
 
 /**
