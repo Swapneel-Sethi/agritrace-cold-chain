@@ -2,7 +2,9 @@ import {
   sha256,
   createGenesisBatch,
   appendBlock,
+  recordApmcInspection,
   verifyHashChainIntegrity,
+  isApmcVerified,
 } from '../lib/cryptoChain';
 
 describe('SHA-256 Hash Function', () => {
@@ -37,6 +39,7 @@ describe('createGenesisBatch', () => {
       weightKg: 500,
       initialGrade: 'Grade A',
       farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Nashik, Maharashtra',
       farmCoords: [19.9975, 73.7898],
     });
@@ -66,6 +69,7 @@ describe('createGenesisBatch', () => {
       weightKg: 500,
       initialGrade: 'Grade A',
       farmerName: 'Farmer One',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Nashik',
       farmCoords: [19.9975, 73.7898],
     });
@@ -76,6 +80,7 @@ describe('createGenesisBatch', () => {
       weightKg: 300,
       initialGrade: 'Grade B',
       farmerName: 'Farmer Two',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Surat',
       farmCoords: [21.1702, 72.8311],
     });
@@ -90,6 +95,7 @@ describe('createGenesisBatch', () => {
       weightKg: 500,
       initialGrade: 'Grade A',
       farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Nashik',
       farmCoords: [19.9975, 73.7898],
     });
@@ -119,6 +125,7 @@ describe('createGenesisBatch', () => {
       weightKg: 200,
       initialGrade: 'Grade A',
       farmerName: 'Bhaven Joshi',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Vadodara',
       farmCoords: [22.3072, 73.1812],
     });
@@ -138,6 +145,7 @@ describe('verifyHashChainIntegrity', () => {
       weightKg: 500,
       initialGrade: 'Grade A',
       farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Nashik',
       farmCoords: [19.9975, 73.7898],
     });
@@ -156,6 +164,7 @@ describe('verifyHashChainIntegrity', () => {
       weightKg: 500,
       initialGrade: 'Grade A',
       farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Nashik',
       farmCoords: [19.9975, 73.7898],
     });
@@ -175,6 +184,7 @@ describe('verifyHashChainIntegrity', () => {
       weightKg: 500,
       initialGrade: 'Grade A',
       farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Nashik',
       farmCoords: [19.9975, 73.7898],
     });
@@ -202,6 +212,7 @@ describe('verifyHashChainIntegrity', () => {
       weightKg: 500,
       initialGrade: 'Grade A',
       farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-00000',
       farmLocationName: 'Nashik',
       farmCoords: [19.9975, 73.7898],
     });
@@ -237,5 +248,94 @@ describe('verifyHashChainIntegrity', () => {
     });
     expect(result.isValid).toBe(false);
     expect(result.reason).toBe('Passport has no blocks');
+  });
+});
+
+describe('recordApmcInspection', () => {
+  const baseBatch = async () =>
+    createGenesisBatch({
+      batchId: 'BATCH-APMC-001',
+      crop: 'Tomatoes',
+      variety: 'Roma',
+      weightKg: 500,
+      initialGrade: 'Grade A',
+      farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-11111',
+      farmLocationName: 'Nashik, Maharashtra',
+      farmCoords: [19.9975, 73.7898],
+    });
+
+  it('starts life unverified', async () => {
+    const passport = await baseBatch();
+    expect(isApmcVerified(passport)).toBe(false);
+    expect(passport.apmcVerification).toBeUndefined();
+  });
+
+  it('appends an APMC_INSPECTION block signed by the inspector', async () => {
+    const passport = await baseBatch();
+    const verified = await recordApmcInspection(passport, {
+      inspectorName: 'Sunil Deshmukh',
+      certificationId: 'APMC-MH-2024-12345',
+      market: 'Nashik APMC, Pimpalgaon',
+      finalGrade: 'Grade B',
+      notes: 'Minor surface bruising',
+    });
+
+    expect(isApmcVerified(verified)).toBe(true);
+    expect(verified.blocks).toHaveLength(2);
+    expect(verified.blocks[1].stage).toBe('APMC_INSPECTION');
+    expect(verified.blocks[1].actor).toBe('Sunil Deshmukh (APMC Inspector)');
+    expect(verified.blocks[1].payload.certificationId).toBe('APMC-MH-2024-12345');
+    expect(verified.blocks[1].payload.finalGrade).toBe('Grade B');
+    expect(verified.apmcVerification).toMatchObject({
+      inspectorName: 'Sunil Deshmukh',
+      certificationId: 'APMC-MH-2024-12345',
+      market: 'Nashik APMC, Pimpalgaon',
+      finalGrade: 'Grade B',
+      notes: 'Minor surface bruising',
+      blockIndex: 1,
+    });
+    expect(verified.apmcVerification?.blockHash).toBe(verified.blocks[1].hash);
+  });
+
+  it('keeps the chain valid after certification', async () => {
+    const verified = await recordApmcInspection(await baseBatch(), {
+      inspectorName: 'Sunil Deshmukh',
+      certificationId: 'APMC-MH-2024-12345',
+      market: 'Nashik APMC',
+      finalGrade: 'Grade A',
+    });
+
+    const result = await verifyHashChainIntegrity(verified);
+    expect(result.isValid).toBe(true);
+  });
+
+  it('rejects a second certification of the same batch', async () => {
+    const verified = await recordApmcInspection(await baseBatch(), {
+      inspectorName: 'Sunil Deshmukh',
+      certificationId: 'APMC-MH-2024-12345',
+      market: 'Nashik APMC',
+      finalGrade: 'Grade A',
+    });
+
+    await expect(
+      recordApmcInspection(verified, {
+        inspectorName: 'Other Inspector',
+        certificationId: 'APMC-MH-2024-99999',
+        market: 'Pune APMC',
+        finalGrade: 'Grade C',
+      })
+    ).rejects.toThrow('already APMC-certified');
+  });
+
+  it('requires inspector identity fields', async () => {
+    await expect(
+      recordApmcInspection(await baseBatch(), {
+        inspectorName: '   ',
+        certificationId: 'APMC-MH-2024-12345',
+        market: 'Nashik APMC',
+        finalGrade: 'Grade A',
+      })
+    ).rejects.toThrow('required');
   });
 });

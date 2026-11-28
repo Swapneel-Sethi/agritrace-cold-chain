@@ -65,3 +65,60 @@ describe('App Layout', () => {
     expect(screen.getByText('API Connected')).toBeInTheDocument();
   });
 });
+
+describe('Role separation: farmer vs APMC inspector', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    window.location.hash = '#dashboard';
+  });
+
+  it('never asks the farmer for inspector name or certification ID', () => {
+    window.location.hash = '#create-batch';
+    render(<App />);
+
+    // Farmer does NOT provide inspector info
+    expect(screen.queryByText(/APMC Inspector Name/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/APMC Certification ID/i)).not.toBeInTheDocument();
+    // Farmer only provides their declared grade (non-binding)
+    expect(screen.getByText('Your Declared Grade')).toBeInTheDocument();
+    expect(screen.queryByText('Avg Spoilage Risk')).not.toBeInTheDocument();
+  });
+
+  it('gates the inspector queue behind an inspector sign-in', () => {
+    window.location.hash = '#apmc-inspector';
+    render(<App />);
+
+    // Inspector must sign in first
+    expect(screen.getByRole('heading', { name: 'APMC Inspector Portal' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Sign in as Inspector/i })).toBeInTheDocument();
+    expect(screen.queryByText('Inspection Queue')).not.toBeInTheDocument();
+  });
+
+  it('creates a batch and the QR shows AWAITING APMC status', async () => {
+    // 1. Create batch as farmer
+    window.location.hash = '#create-batch';
+    const { rerender } = render(<App />);
+
+    // Fill farmer fields only - no inspector fields
+    fireEvent.change(screen.getByPlaceholderText('Enter crop name'), { target: { value: 'Tomatoes' } });
+    fireEvent.change(screen.getByPlaceholderText('Enter weight in kg'), { target: { value: '250' } });
+    fireEvent.change(screen.getByPlaceholderText('Enter farmer name'), { target: { value: 'Rajesh Patil' } });
+    fireEvent.change(screen.getByPlaceholderText('Enter city, state (e.g., Nashik, Maharashtra)'), {
+      target: { value: 'Nashik, Maharashtra' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Create Batch/i }));
+
+    await screen.findByText(/Batch passport created/i);
+
+    // Navigate to QR codes page
+    window.location.hash = '#qr-codes';
+    window.dispatchEvent(new Event('hashchange'));
+
+    // Use findAllByText to wait for async content
+    const batchElements = await screen.findAllByText(/BATCH-/);
+    expect(batchElements.length).toBeGreaterThan(0);
+
+    // The batch should show "AWAITING APMC" status (not yet verified)
+    expect(await screen.findByText('AWAITING APMC')).toBeInTheDocument();
+  });
+});

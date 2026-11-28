@@ -44,19 +44,41 @@ export interface ProvenanceBlock {
   signature: string;
 }
 
+export type ProduceGrade = 'Grade A' | 'Grade B' | 'Grade C';
+
+/**
+ * Filled in only by an authenticated APMC inspector.
+ * The farmer never supplies any of these fields.
+ */
+export interface ApmcVerification {
+  inspectorName: string;
+  certificationId: string;
+  market: string;
+  finalGrade: ProduceGrade;
+  notes?: string;
+  verifiedAt: string;
+  blockIndex: number;
+  blockHash: string;
+}
+
 export interface BatchPassport {
   batchId: string;
   crop: string;
   variety: string;
   weightKg: number;
-  initialGrade: 'Grade A' | 'Grade B' | 'Grade C';
+  /** Grade the farmer claims at harvest. Not authoritative until APMC signs off. */
+  initialGrade: ProduceGrade;
   farmId: string;
   farmerName: string;
   farmerPhone: string;
   farmCoordinates: [number, number];
-  apmcCertificationId?: string;
   createdAt: string;
   blocks: ProvenanceBlock[];
+  apmcVerification?: ApmcVerification;
+}
+
+export function isApmcVerified(passport: BatchPassport): boolean {
+  return Boolean(passport.apmcVerification);
 }
 
 /**
@@ -67,22 +89,23 @@ export async function createGenesisBatch(params: {
   crop: string;
   variety: string;
   weightKg: number;
-  initialGrade: 'Grade A' | 'Grade B' | 'Grade C';
+  initialGrade: ProduceGrade;
   farmerName: string;
+  farmerPhone: string;
   farmLocationName: string;
   farmCoords: [number, number];
-  apmcCertificationId?: string;
 }): Promise<BatchPassport> {
   const timestamp = new Date().toISOString();
   const payload = {
     crop: params.crop,
     variety: params.variety,
     weightKg: params.weightKg,
-    initialGrade: params.initialGrade,
+    farmerDeclaredGrade: params.initialGrade,
     farmerName: params.farmerName,
+    farmerPhone: params.farmerPhone,
     farmCoords: params.farmCoords,
-    apmcCertificationId: params.apmcCertificationId || null,
-    standard: "SIH25045-APMC-CERTIFIED"
+    certificationStatus: 'PENDING_APMC_VERIFICATION',
+    standard: 'SIH25045-APMC-CERTIFIED',
   };
 
   const payloadString = JSON.stringify(payload);
@@ -112,9 +135,8 @@ export async function createGenesisBatch(params: {
     initialGrade: params.initialGrade,
     farmId: `FPO-MH-NSK-${Math.floor(1000 + Math.random() * 9000)}`,
     farmerName: params.farmerName,
-    farmerPhone: "+91-98220-41829",
+    farmerPhone: params.farmerPhone,
     farmCoordinates: params.farmCoords,
-    apmcCertificationId: params.apmcCertificationId,
     createdAt: timestamp,
     blocks: [genesisBlock]
   };
@@ -152,6 +174,73 @@ export async function appendBlock(
   return {
     ...passport,
     blocks: [...passport.blocks, newBlock]
+  };
+}
+
+/**
+ * Signs an APMC inspection onto the chain.
+ * Only the inspector's own portal calls this — the farmer has no access to it.
+ */
+export async function recordApmcInspection(
+  passport: BatchPassport,
+  inspection: {
+    inspectorName: string;
+    certificationId: string;
+    market: string;
+    finalGrade: ProduceGrade;
+    notes?: string;
+  }
+): Promise<BatchPassport> {
+  if (passport.apmcVerification) {
+    throw new Error(`Batch ${passport.batchId} is already APMC-certified`);
+  }
+
+  const trimmed = {
+    inspectorName: inspection.inspectorName.trim(),
+    certificationId: inspection.certificationId.trim(),
+    market: inspection.market.trim(),
+    finalGrade: inspection.finalGrade,
+    notes: inspection.notes?.trim() || undefined,
+  };
+
+  if (!trimmed.inspectorName || !trimmed.certificationId || !trimmed.market) {
+    throw new Error('Inspector name, certification ID and APMC market are required');
+  }
+
+  const verifiedAt = new Date().toISOString();
+  const payload = {
+    certificationStatus: 'VERIFIED',
+    inspectorName: trimmed.inspectorName,
+    certificationId: trimmed.certificationId,
+    apmcMarket: trimmed.market,
+    farmerDeclaredGrade: passport.initialGrade,
+    finalGrade: trimmed.finalGrade,
+    inspectionNotes: trimmed.notes ?? null,
+    verifiedAt,
+  };
+
+  const withBlock = await appendBlock(
+    passport,
+    'APMC_INSPECTION',
+    `${trimmed.inspectorName} (APMC Inspector)`,
+    { name: trimmed.market, latitude: passport.farmCoordinates[0], longitude: passport.farmCoordinates[1] },
+    payload
+  );
+
+  const block = withBlock.blocks[withBlock.blocks.length - 1];
+
+  return {
+    ...withBlock,
+    apmcVerification: {
+      inspectorName: trimmed.inspectorName,
+      certificationId: trimmed.certificationId,
+      market: trimmed.market,
+      finalGrade: trimmed.finalGrade,
+      notes: trimmed.notes,
+      verifiedAt,
+      blockIndex: block.index,
+      blockHash: block.hash,
+    },
   };
 }
 
