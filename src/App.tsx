@@ -1357,7 +1357,7 @@ function DriverPortal({
       setMapCenter({ lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] });
       setTripRoute([
         { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
-        { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
+        { lat: selected.farmCoordinates[0] + 0.05, lng: selected.farmCoordinates[1] + 0.05 },
       ]);
 
       // Geocode destination BEFORE clearing fields so we get correct coordinates
@@ -1373,7 +1373,7 @@ function DriverPortal({
             ]);
           }
         } catch {
-          /* geocoding failed - map centers on farm instead */
+          /* geocoding failed - map uses offset fallback */
         }
       }
 
