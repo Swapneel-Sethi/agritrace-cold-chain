@@ -59,7 +59,7 @@ async function geocodeAddress(query: string): Promise<{ lat: number; lon: number
   try {
     const res = await fetch(
       `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1`,
-      { headers: { 'Accept-Language': 'en' } }
+      { headers: { 'Accept-Language': 'en', 'User-Agent': 'AgriTrace/1.0 (cold-chain provenance demo)' } }
     );
     const data = await res.json();
     if (!data || data.length === 0) return null;
@@ -1680,7 +1680,7 @@ function DriverPortal({
               </div>
 
               {/* Live Route Map */}
-              {destCoords && mapCenter && typeof fetch === 'undefined' && (
+              {selected && selectedStatus === 'IN_TRANSIT' && (
                 <MapErrorBoundary>
                   <div className="bg-[#0f1011] border border-[#232529] rounded-xl p-6">
                     <div className="flex items-center justify-between mb-3">
@@ -1691,7 +1691,10 @@ function DriverPortal({
                     </div>
                     <div className="w-full h-64 rounded-lg border border-[#232529] overflow-hidden relative">
                       <MapContainer
-                        center={[mapCenter.lat, mapCenter.lng]}
+                        center={[
+                          mapCenter?.lat ?? selected.farmCoordinates[0],
+                          mapCenter?.lng ?? selected.farmCoordinates[1],
+                        ]}
                         zoom={9}
                         style={{ height: '100%', width: '100%' }}
                       >
@@ -1709,14 +1712,16 @@ function DriverPortal({
                           </Popup>
                         </Marker>
                         {/* Destination marker */}
-                        <Marker position={[destCoords.lat, destCoords.lng]}>
-                          <Popup>
-                            <div className="text-sm">
-                              <p className="font-bold">Destination</p>
-                              <p>{destination}</p>
-                            </div>
-                          </Popup>
-                        </Marker>
+                        {destCoords && (
+                          <Marker position={[destCoords.lat, destCoords.lng]}>
+                            <Popup>
+                              <div className="text-sm">
+                                <p className="font-bold">Destination</p>
+                                <p>{destination}</p>
+                              </div>
+                            </Popup>
+                          </Marker>
+                        )}
                         {/* Route line */}
                         {tripRoute.length > 1 && (
                           <Polyline
@@ -1730,7 +1735,9 @@ function DriverPortal({
                       </MapContainer>
                     </div>
                     <p className="text-xs text-[#62666d] mt-2">
-                      Route: {destination} · OpenStreetMap (free, open source)
+                      {destination
+                        ? `Route: ${destination} · OpenStreetMap (free, open source)`
+                        : 'Map centered on farm · OpenStreetMap (free, open source)'}
                     </p>
                   </div>
                 </MapErrorBoundary>
