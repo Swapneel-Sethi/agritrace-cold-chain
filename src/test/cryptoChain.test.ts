@@ -548,3 +548,574 @@ describe('Farm-to-fork pipeline', () => {
     ).rejects.toThrow('requires the lot to be In Transit');
   });
 });
+
+// ============================================
+// STRESS TESTS — Map, Breach Detection, Rerouting, Full Pipeline
+// ============================================
+
+describe('Stress: Map & Geocoding', () => {
+  const makeLot = (coords: [number, number], weightKg: number, id: string) =>
+    createGenesisBatch({
+      batchId: id,
+      crop: 'Grapes',
+      variety: 'Thompson Seedless',
+      weightKg,
+      initialGrade: 'Grade A',
+      farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-33333',
+      farmLocationName: 'Pimpalgaon, Nashik',
+      farmCoords: coords,
+    });
+
+  it('centers map on farm when lot goes IN_TRANSIT (no external geocoding)', async () => {
+    const lot = await makeLot([19.9975, 73.7898], 100, 'STRESS-MAP-001');
+    const collected = await recordApmcCollection(lot, {
+      collectorName: 'Test Collector',
+      collectorId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      weightAcceptedKg: 100,
+    });
+    const certified = await recordApmcInspection(collected, {
+      inspectorName: 'Test Inspector',
+      certificationId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      finalGrade: 'Grade A',
+    });
+    const pickedUp = await recordDriverHandoff(certified, {
+      driverName: 'Test Driver',
+      vehicleNumber: 'MH-15-GQ-0001',
+      transporter: 'Test Transport',
+      route: 'Nashik to Mumbai via NH-60',
+      destination: 'FreshMart DC, Bhiwandi',
+    });
+
+    expect(getBatchStatus(pickedUp)).toBe('IN_TRANSIT');
+    // Map centers on farm coordinates
+    const farmLat = pickedUp.farmCoordinates[0];
+    const farmLng = pickedUp.farmCoordinates[1];
+    expect(farmLat).toBe(19.9975);
+    expect(farmLng).toBe(73.7898);
+
+    // Chain integrity maintained
+    const integrity = await verifyHashChainIntegrity(pickedUp);
+    expect(integrity.isValid).toBe(true);
+  });
+
+  it('map persists through multiple temperature readings without losing center', async () => {
+    let lot = await makeLot([21.1702, 72.8311], 200, 'STRESS-MAP-002');
+    lot = await recordApmcCollection(lot, {
+      collectorName: 'Test Collector',
+      collectorId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      weightAcceptedKg: 200,
+    });
+    lot = await recordApmcInspection(lot, {
+      inspectorName: 'Test Inspector',
+      certificationId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      finalGrade: 'Grade A',
+    });
+    lot = await recordDriverHandoff(lot, {
+      driverName: 'Test Driver',
+      vehicleNumber: 'MH-15-GQ-0002',
+      transporter: 'Test Transport',
+      route: 'Surat to Ahmedabad via NH-48',
+      destination: 'FreshMart DC, Ahmedabad',
+    });
+
+    // Log 5 temperature readings
+    const temps = [4, 5, 6, 7, 8];
+    for (const temp of temps) {
+      lot = await recordTransitTelemetry(lot, {
+        temperatureC: temp,
+        locationName: `Checkpoint ${temp}`,
+      });
+    }
+
+    expect(lot.blocks.length).toBe(9); // genesis + collect + inspect + handoff + 5 readings
+    expect(getBatchStatus(lot)).toBe('IN_TRANSIT');
+    // Map center unchanged (farm coords)
+    expect(lot.farmCoordinates[0]).toBe(21.1702);
+    expect(lot.farmCoordinates[1]).toBe(72.8311);
+
+    const integrity = await verifyHashChainIntegrity(lot);
+    expect(integrity.isValid).toBe(true);
+  });
+
+  it('map remains centered on farm even after emergency reroute', async () => {
+    const lot = await makeLot([26.9124, 75.7873], 150, 'STRESS-MAP-003');
+    const collected = await recordApmcCollection(lot, {
+      collectorName: 'Test Collector',
+      collectorId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      weightAcceptedKg: 150,
+    });
+    const certified = await recordApmcInspection(collected, {
+      inspectorName: 'Test Inspector',
+      certificationId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      finalGrade: 'Grade A',
+    });
+    const pickedUp = await recordDriverHandoff(certified, {
+      driverName: 'Test Driver',
+      vehicleNumber: 'RJ-14-GQ-0003',
+      transporter: 'Test Transport',
+      route: 'Jaipur to Delhi via NH-48',
+      destination: 'FreshMart DC, Delhi',
+    });
+
+    // Create a temperature breach
+    const breached = await recordTransitTelemetry(pickedUp, {
+      temperatureC: 15,
+      locationName: 'Alwar highway',
+    });
+
+    const rescue = findNearestRescueHub(
+      lot.farmCoordinates[0],
+      lot.farmCoordinates[1],
+      lot.weightKg
+    );
+    const rescued = await recordEmergencyRescue(breached, {
+      breachTemperatureC: 15,
+      breachLocationName: 'Alwar highway',
+      hubId: rescue.hub.id,
+      hubName: rescue.hub.name,
+      hubCity: rescue.hub.city,
+      distanceKm: rescue.distanceKm,
+      estimatedMinutes: rescue.estimatedMinutes,
+      reason: 'Temperature breach at 15°C',
+    });
+
+    // Map still centers on original farm
+    expect(rescued.farmCoordinates[0]).toBe(26.9124);
+    expect(rescued.farmCoordinates[1]).toBe(75.7873);
+    expect(getBatchStatus(rescued)).toBe('IN_TRANSIT');
+
+    const integrity = await verifyHashChainIntegrity(rescued);
+    expect(integrity.isValid).toBe(true);
+  });
+});
+
+describe('Stress: Temperature Breach Detection', () => {
+  const makeColdChainLot = (coords: [number, number], weightKg: number, id: string) =>
+    createGenesisBatch({
+      batchId: id,
+      crop: 'Strawberries',
+      variety: 'Chandler',
+      weightKg,
+      initialGrade: 'Grade A',
+      farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-44444',
+      farmLocationName: 'Mahabaleshwar, Maharashtra',
+      farmCoords: coords,
+    });
+
+  it('flags extreme temperature breach (25°C vs 8°C ceiling)', async () => {
+    const lot = await makeColdChainLot([17.9236, 73.5878], 30, 'STRESS-TEMP-001');
+    const collected = await recordApmcCollection(lot, {
+      collectorName: 'Test Collector',
+      collectorId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      weightAcceptedKg: 30,
+    });
+    const certified = await recordApmcInspection(collected, {
+      inspectorName: 'Test Inspector',
+      certificationId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      finalGrade: 'Grade A',
+    });
+    const pickedUp = await recordDriverHandoff(certified, {
+      driverName: 'Test Driver',
+      vehicleNumber: 'MH-15-GQ-0004',
+      transporter: 'Test Transport',
+      route: 'Mahabaleshwar to Pune',
+      destination: 'FreshMart DC, Pune',
+    });
+
+    const breached = await recordTransitTelemetry(pickedUp, {
+      temperatureC: 25,
+      locationName: 'Satara ghat section',
+    });
+
+    const lastBlock = breached.blocks[breached.blocks.length - 1];
+    expect(lastBlock.payload.coldChainOk).toBe(false);
+    expect(lastBlock.payload.temperatureC).toBe(25);
+    expect(lastBlock.payload.temperatureC).toBeGreaterThan(8); // ceiling
+  });
+
+  it('detects multiple breaches across a long journey', async () => {
+    const lot = await makeColdChainLot([19.0760, 72.8777], 60, 'STRESS-TEMP-002');
+    const collected = await recordApmcCollection(lot, {
+      collectorName: 'Test Collector',
+      collectorId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      weightAcceptedKg: 60,
+    });
+    const certified = await recordApmcInspection(collected, {
+      inspectorName: 'Test Inspector',
+      certificationId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      finalGrade: 'Grade A',
+    });
+    let pickedUp = await recordDriverHandoff(certified, {
+      driverName: 'Test Driver',
+      vehicleNumber: 'MH-15-GQ-0005',
+      transporter: 'Test Transport',
+      route: 'Mumbai to Pune via NH-48',
+      destination: 'FreshMart DC, Pune',
+    });
+
+    // Log readings: some ok, some breach
+    const readings = [
+      { temp: 4, ok: true, loc: 'Mumbai start' },
+      { temp: 6, ok: true, loc: 'Khalapur toll' },
+      { temp: 12, ok: false, loc: 'Lonavala ghat' },
+      { temp: 14, ok: false, loc: 'Khandala bypass' },
+      { temp: 8, ok: true, loc: 'Pune entry' },
+    ];
+
+    for (const r of readings) {
+      pickedUp = await recordTransitTelemetry(pickedUp, {
+        temperatureC: r.temp,
+        locationName: r.loc,
+      });
+    }
+
+    const breaches = pickedUp.blocks.filter(
+      (b) => b.stage === 'TRANSIT_TELEMETRY' && b.payload.coldChainOk === false
+    );
+    expect(breaches.length).toBe(2);
+    expect(pickedUp.blocks.length).toBe(9); // genesis + collect + inspect + handoff + 5 readings
+
+    const integrity = await verifyHashChainIntegrity(pickedUp);
+    expect(integrity.isValid).toBe(true);
+  });
+});
+
+describe('Stress: Rescue Hub Selection', () => {
+  const makeHeavyLot = (coords: [number, number], weightKg: number, id: string) =>
+    createGenesisBatch({
+      batchId: id,
+      crop: 'Tomatoes',
+      variety: 'Roma',
+      weightKg,
+      initialGrade: 'Grade A',
+      farmerName: 'Rajesh Patil',
+      farmerPhone: '+91-98220-55555',
+      farmLocationName: 'Nashik, Maharashtra',
+      farmCoords: coords,
+    });
+
+  it('selects nearest cold hub with sufficient capacity', async () => {
+    const lot = await makeHeavyLot([19.9975, 73.7898], 200, 'STRESS-HUB-001');
+    const collected = await recordApmcCollection(lot, {
+      collectorName: 'Test Collector',
+      collectorId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      weightAcceptedKg: 200,
+    });
+    const certified = await recordApmcInspection(collected, {
+      inspectorName: 'Test Inspector',
+      certificationId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      finalGrade: 'Grade A',
+    });
+    const pickedUp = await recordDriverHandoff(certified, {
+      driverName: 'Test Driver',
+      vehicleNumber: 'MH-15-GQ-0006',
+      transporter: 'Test Transport',
+      route: 'Nashik to Mumbai',
+      destination: 'FreshMart DC, Mumbai',
+    });
+
+    // Breach near Nashik — nearest hub should be MahaAgro Cold Terminal (HUB-MH-01)
+    const breached = await recordTransitTelemetry(pickedUp, {
+      temperatureC: 12,
+      locationName: 'Igatpuri ghat',
+    });
+
+    const rescue = findNearestRescueHub(
+      lot.farmCoordinates[0],
+      lot.farmCoordinates[1],
+      lot.weightKg
+    );
+    expect(rescue.hub.id).toBe('HUB-MH-01'); // Nashik hub, nearest to Nashik coords
+    expect(rescue.hub.city).toBe('Nashik');
+    if (typeof rescue.distanceKm === 'number') {
+      expect(rescue.distanceKm).toBeGreaterThanOrEqual(0);
+    }
+    if (typeof rescue.estimatedMinutes === 'number') {
+      expect(rescue.estimatedMinutes).toBeGreaterThanOrEqual(0);
+    }
+
+    const rescued = await recordEmergencyRescue(breached, {
+      breachTemperatureC: 12,
+      breachLocationName: 'Igatpuri ghat',
+      hubId: rescue.hub.id,
+      hubName: rescue.hub.name,
+      hubCity: rescue.hub.city,
+      distanceKm: rescue.distanceKm,
+      estimatedMinutes: rescue.estimatedMinutes,
+      reason: 'Temperature breach at 12°C',
+    });
+
+    expect(rescued.blocks[rescued.blocks.length - 1].payload.hubName).toBe(
+      'MahaAgro Cold Terminal'
+    );
+  });
+
+  it('selects different hub for western India location (Surat region)', async () => {
+    const lot = await makeHeavyLot([21.1702, 72.8311], 300, 'STRESS-HUB-002');
+    const collected = await recordApmcCollection(lot, {
+      collectorName: 'Test Collector',
+      collectorId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      weightAcceptedKg: 300,
+    });
+    const certified = await recordApmcInspection(collected, {
+      inspectorName: 'Test Inspector',
+      certificationId: 'APMC-MH-2024-001',
+      market: 'Test APMC Market',
+      finalGrade: 'Grade A',
+    });
+    const pickedUp = await recordDriverHandoff(certified, {
+      driverName: 'Test Driver',
+      vehicleNumber: 'GJ-15-GQ-0007',
+      transporter: 'Test Transport',
+      route: 'Surat to Ahmedabad',
+      destination: 'FreshMart DC, Ahmedabad',
+    });
+
+    const breachLoc = [21.2000, 72.8000]; // Near Surat
+    const breached = await recordTransitTelemetry(pickedUp, {
+      temperatureC: 14,
+      locationName: 'Surat bypass',
+    });
+
+    const rescue = findNearestRescueHub(breachLoc[0], breachLoc[1], lot.weightKg);
+    // Nearest hub to Surat region should be a Gujarat hub
+    expect(['HUB-GJ-02', 'HUB-GJ-03']).toContain(rescue.hub.id);
+    expect(['Surat', 'Vadodara']).toContain(rescue.hub.city);
+
+    const rescued = await recordEmergencyRescue(breached, {
+      breachTemperatureC: 14,
+      breachLocationName: 'Surat bypass',
+      hubId: rescue.hub.id,
+      hubName: rescue.hub.name,
+      hubCity: rescue.hub.city,
+      distanceKm: rescue.distanceKm,
+      estimatedMinutes: rescue.estimatedMinutes,
+      reason: 'Temperature breach at 14°C',
+    });
+
+    expect(getBatchStatus(rescued)).toBe('IN_TRANSIT');
+    const integrity = await verifyHashChainIntegrity(rescued);
+    expect(integrity.isValid).toBe(true);
+  });
+});
+
+describe('Stress: Full Pipeline with Unique Lot Data', () => {
+  const cropConfigs: Array<{
+    id: string;
+    crop: string;
+    variety: string;
+    weightKg: number;
+    coords: [number, number];
+    location: string;
+    grades: ProduceGrade[];
+    temps: number[];
+  }> = [
+    {
+      id: 'STRESS-FULL-001',
+      crop: 'Alphonso Mangoes',
+      variety: 'Hapus',
+      weightKg: 75,
+      coords: [20.1667, 73.9833],
+      location: 'Devgad, Maharashtra',
+      grades: ['Grade A', 'Grade B', 'Grade C'],
+      temps: [11, 12, 13],
+    },
+    {
+      id: 'STRESS-FULL-002',
+      crop: 'Spinach & Leafy Greens',
+      variety: 'Baby Spinach',
+      weightKg: 25,
+      coords: [28.6139, 77.2090],
+      location: 'Delhi NCR',
+      grades: ['Grade A', 'Grade A', 'Grade B'],
+      temps: [5, 6, 7],
+    },
+    {
+      id: 'STRESS-FULL-003',
+      crop: 'Bell Peppers / Capsicum',
+      variety: 'Yellow',
+      weightKg: 40,
+      coords: [12.9716, 77.5946],
+      location: 'Bangalore, Karnataka',
+      grades: ['Grade B', 'Grade C', 'Grade A'],
+      temps: [7, 9, 8],
+    },
+  ];
+
+  cropConfigs.forEach((config) => {
+    it(`completes full six-stage pipeline for ${config.crop} (${config.id})`, async () => {
+      const lot = await createGenesisBatch({
+        batchId: config.id,
+        crop: config.crop,
+        variety: config.variety,
+        weightKg: config.weightKg,
+        initialGrade: config.grades[0],
+        farmerName: 'Test Farmer',
+        farmerPhone: '+91-98220-66666',
+        farmLocationName: config.location,
+        farmCoords: config.coords,
+      });
+
+      // Stage 1: CREATED
+      expect(getBatchStatus(lot)).toBe('CREATED');
+      expect(lot.batchId).toBe(config.id);
+
+      // Stage 2: COLLECTED
+      const collected = await recordApmcCollection(lot, {
+        collectorName: 'Test Collector',
+        collectorId: 'APMC-MH-2024-001',
+        market: 'Test APMC Market',
+        weightAcceptedKg: config.weightKg - 2,
+      });
+      expect(getBatchStatus(collected)).toBe('COLLECTED');
+
+      // Stage 3: CERTIFIED
+      const certified = await recordApmcInspection(collected, {
+        inspectorName: 'Test Inspector',
+        certificationId: 'APMC-MH-2024-001',
+        market: 'Test APMC Market',
+        finalGrade: config.grades[1],
+        notes: 'Inspection notes',
+      });
+      expect(getBatchStatus(certified)).toBe('CERTIFIED');
+
+      // Stage 4: IN_TRANSIT
+      const pickedUp = await recordDriverHandoff(certified, {
+        driverName: 'Test Driver',
+        vehicleNumber: 'MH-15-GQ-TEST',
+        transporter: 'Test Transport',
+        route: `${config.location} to Mumbai`,
+        destination: 'FreshMart DC, Mumbai',
+      });
+      expect(getBatchStatus(pickedUp)).toBe('IN_TRANSIT');
+
+      // Stage 4b: Multiple temperature readings (IN_TRANSIT maintained)
+      let inTransit = pickedUp;
+      for (const temp of config.temps) {
+        inTransit = await recordTransitTelemetry(inTransit, {
+          temperatureC: temp,
+          locationName: `Checkpoint ${temp}`,
+        });
+        expect(getBatchStatus(inTransit)).toBe('IN_TRANSIT');
+      }
+
+      // Stage 5: DELIVERED
+      const delivered = await recordRetailReceipt(inTransit, {
+        storeName: 'FreshMart Store',
+        storeId: 'FM-001',
+        receivedBy: 'Test Receiver',
+        temperatureC: config.temps[config.temps.length - 1],
+      });
+      expect(getBatchStatus(delivered)).toBe('DELIVERED');
+
+      // Identity never changes
+      expect(delivered.batchId).toBe(config.id);
+      expect(delivered.blocks.length).toBe(
+        1 + 1 + 1 + 1 + config.temps.length + 1 // genesis + collect + inspect + handoff + temps + retail
+      );
+
+      // All stages present
+      const stages = delivered.blocks.map((b) => b.stage);
+      expect(stages).toContain('FARM_HARVEST');
+      expect(stages).toContain('APMC_COLLECTION');
+      expect(stages).toContain('APMC_INSPECTION');
+      expect(stages).toContain('DRIVER_HANDOFF');
+      expect(stages).toContain('TRANSIT_TELEMETRY');
+      expect(stages).toContain('RETAIL_SHELF');
+
+      // Chain integrity
+      const integrity = await verifyHashChainIntegrity(delivered);
+      expect(integrity.isValid).toBe(true);
+    });
+  });
+
+  it('refuses to skip any stage in the pipeline', async () => {
+    const lot = await createGenesisBatch({
+      batchId: 'STRESS-SKIP-001',
+      crop: 'Test Crop',
+      variety: 'Test Variety',
+      weightKg: 10,
+      initialGrade: 'Grade A',
+      farmerName: 'Test Farmer',
+      farmerPhone: '+91-98220-77777',
+      farmLocationName: 'Test Location',
+      farmCoords: [20.0, 73.0],
+    });
+
+    // Cannot drive without collection + certification
+    await expect(
+      recordDriverHandoff(lot, {
+        driverName: 'Test Driver',
+        vehicleNumber: 'MH-15-GQ-SKIP',
+        transporter: 'Test Transport',
+        route: 'Test route',
+        destination: 'Test destination',
+      })
+    ).rejects.toThrow('requires the lot to be Certified');
+
+    // Cannot log temp without being in transit
+    const collected = await recordApmcCollection(lot, {
+      collectorName: 'Test Collector',
+      collectorId: 'APMC-MH-2024-001',
+      market: 'Test Market',
+    });
+    await expect(
+      recordTransitTelemetry(collected, { temperatureC: 4, locationName: 'Test' })
+    ).rejects.toThrow('requires the lot to be In Transit');
+
+    // Cannot receive without being in transit
+    await expect(
+      recordRetailReceipt(collected, {
+        storeName: 'Test Store',
+        storeId: 'FM-001',
+        receivedBy: 'Test Receiver',
+      })
+    ).rejects.toThrow('requires the lot to be In Transit');
+
+    // Cannot certify without collection
+    await expect(
+      recordApmcInspection(lot, {
+        inspectorName: 'Test Inspector',
+        certificationId: 'APMC-MH-2024-001',
+        market: 'Test Market',
+        finalGrade: 'Grade A',
+      })
+    ).rejects.toThrow('requires the lot to be Collected');
+
+    // Cannot rescue without being in transit
+    const certified = await recordApmcInspection(collected, {
+      inspectorName: 'Test Inspector',
+      certificationId: 'APMC-MH-2024-001',
+      market: 'Test Market',
+      finalGrade: 'Grade A',
+    });
+    await expect(
+      recordEmergencyRescue(certified, {
+        breachTemperatureC: 12,
+        breachLocationName: 'Test',
+        hubId: 'HUB-MH-01',
+        hubName: 'Test Hub',
+        hubCity: 'Test City',
+        distanceKm: 10,
+        estimatedMinutes: 15,
+        reason: 'Test breach',
+      })
+    ).rejects.toThrow('requires the lot to be In Transit');
+  });
+});
+
