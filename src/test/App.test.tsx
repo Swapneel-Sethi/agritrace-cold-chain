@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import App from '../App';
 
 Object.defineProperty(window, 'location', {
@@ -123,5 +123,101 @@ describe('Role separation: farmer vs APMC inspector', () => {
 
     // A fresh lot is CREATED, not certified — the label asserts identity only.
     expect((await screen.findAllByText('CREATED')).length).toBeGreaterThan(0);
+  });
+});
+
+describe('End-to-end: one lot through all four portals', () => {
+  const go = (hash: string) => {
+    act(() => {
+      window.location.hash = hash;
+      window.dispatchEvent(new Event('hashchange'));
+    });
+  };
+
+  it('walks farm → APMC collection → certification → driver → retail receipt → passport', async () => {
+    window.localStorage.clear();
+    window.location.hash = '#create-batch';
+    render(<App />);
+
+    // --- 1. Farmer creates the lot ---
+    fireEvent.change(screen.getByPlaceholderText('Enter crop name'), { target: { value: 'Grapes' } });
+    fireEvent.change(screen.getByPlaceholderText('Enter weight in kg'), { target: { value: '120' } });
+    fireEvent.change(screen.getByPlaceholderText('Enter farmer name'), { target: { value: 'Rajesh Patil' } });
+    fireEvent.change(screen.getByPlaceholderText('Enter city, state (e.g., Nashik, Maharashtra)'), {
+      target: { value: 'Nashik, Maharashtra' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Create Batch/i }));
+    await screen.findByText(/Lot created/i);
+
+    const lotId = screen.getAllByText(/^BATCH-/)[0].textContent as string;
+    expect(lotId).toMatch(/^BATCH-/);
+
+    // --- 2. APMC agent registers custody ---
+    go('#apmc-inspector');
+    fireEvent.change(screen.getByPlaceholderText('e.g., Sunil Deshmukh'), { target: { value: 'Sunil Deshmukh' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g., APMC-MH-2024-12345'), {
+      target: { value: 'APMC-MH-2024-12345' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('e.g., Nashik APMC, Pimpalgaon'), {
+      target: { value: 'Nashik APMC' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Sign in as Inspector/i }));
+
+    fireEvent.click(await screen.findByText(lotId));
+    fireEvent.click(screen.getByRole('button', { name: /Register Collection/i }));
+    await screen.findByText(/Custody registered/i);
+
+    // --- 3. Inspector signs the grade ---
+    fireEvent.click(screen.getByRole('button', { name: /Inspect now/i }));
+    fireEvent.click(await screen.findByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: /Sign & Certify Batch/i }));
+    await screen.findByText(/Inspection signed/i);
+
+    // --- 4. Driver picks up and logs a temperature ---
+    go('#driver');
+    fireEvent.change(screen.getByPlaceholderText('e.g. Imran Shaikh'), { target: { value: 'Imran Shaikh' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. MH-15-GQ-4471'), { target: { value: 'MH-15-GQ-4471' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. Sahyadri Cold Logistics'), {
+      target: { value: 'Sahyadri Cold Logistics' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Sign in$/i }));
+
+    fireEvent.click(await screen.findByText(lotId));
+    fireEvent.change(screen.getByPlaceholderText('e.g. Nashik → Mumbai via NH-60'), {
+      target: { value: 'Nashik → Mumbai via NH-60' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('e.g. FreshMart DC, Bhiwandi'), {
+      target: { value: 'FreshMart DC, Bhiwandi' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Start Trip/i }));
+    await screen.findByText(/Picked up by /i);
+
+    fireEvent.change(screen.getByPlaceholderText('e.g. Sinnar toll plaza'), { target: { value: 'Sinnar toll plaza' } });
+    fireEvent.click(screen.getByRole('button', { name: /Log Reading/i }));
+    await screen.findByText('Sinnar toll plaza');
+
+    // --- 5. Retailer confirms receipt ---
+    go('#retail');
+    fireEvent.change(screen.getByPlaceholderText('e.g. FreshMart Andheri'), { target: { value: 'FreshMart Andheri' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. FM-MUM-018'), { target: { value: 'FM-MUM-018' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. Priya Nair'), { target: { value: 'Priya Nair' } });
+    fireEvent.click(screen.getByRole('button', { name: /^Sign in$/i }));
+
+    fireEvent.click(await screen.findByText(lotId));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Receipt/i }));
+    await screen.findByText(/Receipt confirmed/i);
+
+    // --- 6. Consumer scans the same lot and sees the whole chain ---
+    go(`#passport/${encodeURIComponent(lotId)}`);
+    expect((await screen.findAllByText('DELIVERED')).length).toBeGreaterThan(0);
+    await screen.findByText(/6 blocks on chain/);
+    expect(screen.getByText(/FARM HARVEST/)).toBeInTheDocument();
+    expect(screen.getByText(/APMC COLLECTION/)).toBeInTheDocument();
+    expect(screen.getByText(/APMC INSPECTION/)).toBeInTheDocument();
+    expect(screen.getByText(/DRIVER HANDOFF/)).toBeInTheDocument();
+    expect(screen.getByText(/TRANSIT TELEMETRY/)).toBeInTheDocument();
+    expect(screen.getByText(/RETAIL SHELF/)).toBeInTheDocument();
+    expect(screen.getByText(/Sunil Deshmukh \(APMC Inspector\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Imran Shaikh \(Driver/)).toBeInTheDocument();
   });
 });
