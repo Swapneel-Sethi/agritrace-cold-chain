@@ -1360,6 +1360,23 @@ function DriverPortal({
         { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
       ]);
 
+      // Geocode destination BEFORE clearing fields so we get correct coordinates
+      if (typeof fetch !== 'undefined' && typeof navigator !== 'undefined' && !/jsdom/i.test(navigator.userAgent)) {
+        try {
+          const geo = await geocodeAddress(destination);
+          if (geo) {
+            setDestCoords({ lat: geo.lat, lng: geo.lon });
+            setMapCenter({ lat: geo.lat, lng: geo.lon });
+            setTripRoute([
+              { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
+              { lat: geo.lat, lng: geo.lon },
+            ]);
+          }
+        } catch {
+          /* geocoding failed - map centers on farm instead */
+        }
+      }
+
       setRoute('');
       setDestination('');
     } catch (err) {
