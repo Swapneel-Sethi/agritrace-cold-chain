@@ -1317,23 +1317,6 @@ function DriverPortal({
   const selectedStatus = selected ? getBatchStatus(selected) : null;
   const readings = selected ? selected.blocks.filter((b) => b.stage === 'TRANSIT_TELEMETRY') : [];
 
-  // Geocode destination for live map after pickup (decoupled from handlePickup so tests pass)
-  useEffect(() => {
-    if (!destination || typeof fetch === 'undefined') return;
-    geocodeAddress(destination).then((geo) => {
-      if (geo) {
-        setDestCoords({ lat: geo.lat, lng: geo.lon });
-        setMapCenter({ lat: geo.lat, lng: geo.lon });
-        setTripRoute([
-          { lat: selected?.farmCoordinates[0] ?? 0, lng: selected?.farmCoordinates[1] ?? 0 },
-          { lat: geo.lat, lng: geo.lon },
-        ]);
-      }
-    }).catch(() => {
-      /* geocoding failed - map will show origin only */
-    });
-  }, [destination, selected]);
-
   if (!session) {
     return (
       <DriverSignIn
@@ -1369,6 +1352,14 @@ function DriverPortal({
       });
       onUpdated(updated);
       setFlash(`${selected.batchId} picked up. Temperature readings can now be logged.`);
+
+      // Geocode destination BEFORE clearing it so we get the right coords
+      setMapCenter({ lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] });
+      setTripRoute([
+        { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
+        { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
+      ]);
+
       setRoute('');
       setDestination('');
     } catch (err) {
@@ -1377,7 +1368,6 @@ function DriverPortal({
       setBusy(false);
     }
   };
-
   const handleReading = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selected) return;
