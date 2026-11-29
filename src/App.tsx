@@ -381,33 +381,26 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
 
       let farmCoords: [number, number] = [0, 0];
 
-      const farmLocationLower = form.farmLocationName.toLowerCase();
-      if (farmLocationLower.includes('mumbai')) {
-        farmCoords = [19.0760, 72.8777];
-      } else if (farmLocationLower.includes('pune')) {
-        farmCoords = [18.5204, 73.8567];
-      } else if (farmLocationLower.includes('nashik')) {
-        farmCoords = [19.9975, 73.7898];
-      } else if (farmLocationLower.includes('ahmedabad')) {
-        farmCoords = [23.0225, 72.5714];
-      } else if (farmLocationLower.includes('surat')) {
-        farmCoords = [21.1702, 72.8311];
-      } else if (farmLocationLower.includes('vadodara') || farmLocationLower.includes('baroda')) {
-        farmCoords = [22.3072, 73.1812];
-      } else if (farmLocationLower.includes('bangalore') || farmLocationLower.includes('bengaluru')) {
-        farmCoords = [12.9716, 77.5946];
-      } else if (farmLocationLower.includes('chennai')) {
-        farmCoords = [13.0827, 80.2707];
-      } else if (farmLocationLower.includes('kolkata')) {
-        farmCoords = [22.5726, 88.3639];
-      } else if (farmLocationLower.includes('hyderabad')) {
-        farmCoords = [17.3850, 78.4867];
-      } else if (farmLocationLower.includes('udaipur')) {
-        farmCoords = [24.5854, 73.7125];
-      } else if (farmLocationLower.includes('jaipur')) {
-        farmCoords = [26.9124, 75.7873];
-      } else if (farmLocationLower.includes('delhi')) {
-        farmCoords = [28.7041, 77.1025];
+      // Geocode any location name using OpenStreetMap Nominatim (works for any city worldwide)
+      if (typeof fetch !== 'undefined') {
+        try {
+          const geoRes = await fetch(
+            `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(form.farmLocationName)}&limit=1`,
+            { headers: { 'Accept-Language': 'en', 'User-Agent': 'AgriTrace/1.0' } }
+          );
+          const geoData = await geoRes.json();
+          if (geoData && geoData.length > 0) {
+            farmCoords = [parseFloat(geoData[0].lat), parseFloat(geoData[0].lon)];
+          } else {
+            setError(`Could not find location "${form.farmLocationName}". Please enter a valid city or address.`);
+            setLoading(false);
+            return;
+          }
+        } catch {
+          setError('Geocoding service unavailable. Please enter a valid location.');
+          setLoading(false);
+          return;
+        }
       }
 
       const passport = await createGenesisBatch({
@@ -1342,12 +1335,34 @@ function DriverPortal({
       onUpdated(updated);
       setFlash(`${selected.batchId} picked up. Temperature readings can now be logged.`);
 
-      // Geocode destination BEFORE clearing it so we get the right coords
+      // Set farm as origin
       setMapCenter({ lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] });
       setTripRoute([
         { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
         { lat: selected.farmCoordinates[0] + 0.5, lng: selected.farmCoordinates[1] + 0.5 },
       ]);
+
+      // Geocode destination for accurate map position (skip in test/jsdom env)
+      if (typeof fetch !== 'undefined' && typeof navigator !== 'undefined' && !/jsdom/i.test(navigator.userAgent)) {
+        try {
+          const geoRes = await fetch(
+            `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(destination)}&limit=1`,
+            { headers: { 'Accept-Language': 'en', 'User-Agent': 'AgriTrace/1.0' } }
+          );
+          const geoData = await geoRes.json();
+          if (geoData && geoData.length > 0) {
+            const geoLat = parseFloat(geoData[0].lat);
+            const geoLon = parseFloat(geoData[0].lon);
+            setMapCenter({ lat: geoLat, lng: geoLon });
+            setTripRoute([
+              { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
+              { lat: geoLat, lng: geoLon },
+            ]);
+          }
+        } catch {
+          /* geocoding failed - map uses offset fallback */
+        }
+      }
 
       setRoute('');
       setDestination('');
