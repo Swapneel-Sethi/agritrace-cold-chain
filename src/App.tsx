@@ -382,12 +382,26 @@ function CreateBatch({ onBatchCreated }: { onBatchCreated: (passport: BatchPassp
       let farmCoords: [number, number] = [0, 0];
 
       const farmLocationLower = form.farmLocationName.toLowerCase();
-      if (farmLocationLower.includes('nashik')) {
+      if (farmLocationLower.includes('mumbai')) {
+        farmCoords = [19.0760, 72.8777];
+      } else if (farmLocationLower.includes('pune')) {
+        farmCoords = [18.5204, 73.8567];
+      } else if (farmLocationLower.includes('nashik')) {
         farmCoords = [19.9975, 73.7898];
+      } else if (farmLocationLower.includes('ahmedabad')) {
+        farmCoords = [23.0225, 72.5714];
       } else if (farmLocationLower.includes('surat')) {
         farmCoords = [21.1702, 72.8311];
       } else if (farmLocationLower.includes('vadodara') || farmLocationLower.includes('baroda')) {
         farmCoords = [22.3072, 73.1812];
+      } else if (farmLocationLower.includes('bangalore') || farmLocationLower.includes('bengaluru')) {
+        farmCoords = [12.9716, 77.5946];
+      } else if (farmLocationLower.includes('chennai')) {
+        farmCoords = [13.0827, 80.2707];
+      } else if (farmLocationLower.includes('kolkata')) {
+        farmCoords = [22.5726, 88.3639];
+      } else if (farmLocationLower.includes('hyderabad')) {
+        farmCoords = [17.3850, 78.4867];
       } else if (farmLocationLower.includes('udaipur')) {
         farmCoords = [24.5854, 73.7125];
       } else if (farmLocationLower.includes('jaipur')) {
