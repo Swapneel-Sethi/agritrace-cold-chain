@@ -1332,7 +1332,7 @@ function DriverPortal({
       setMapCenter({ lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] });
       setTripRoute([
         { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
-        { lat: selected.farmCoordinates[0] + 0.08, lng: selected.farmCoordinates[1] + 0.08 },
+        { lat: selected.farmCoordinates[0] + 0.5, lng: selected.farmCoordinates[1] + 0.5 },
       ]);
 
       setRoute('');
@@ -1461,7 +1461,7 @@ function DriverPortal({
       setMapCenter({ lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] });
       setTripRoute([
         { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
-        { lat: selected.farmCoordinates[0] + 0.08, lng: selected.farmCoordinates[1] + 0.08 },
+        { lat: selected.farmCoordinates[0] + 0.5, lng: selected.farmCoordinates[1] + 0.5 },
       ]);
       setFlash(`🚨 Rerouted to ${breachAlert.hub.name}, ${breachAlert.hub.city}. Distance: ${breachAlert.distanceKm} km (~${breachAlert.estimatedMinutes} min).`);
       setBreachAlert(null);
@@ -1670,6 +1670,15 @@ function DriverPortal({
                             <div className="text-sm">
                               <p className="font-bold">Farm / Origin</p>
                               <p>{selected.blocks[0].location.name}</p>
+                            </div>
+                          </Popup>
+                        </Marker>
+                        {/* Destination marker */}
+                        <Marker position={tripRoute[1]}>
+                          <Popup>
+                            <div className="text-sm">
+                              <p className="font-bold">Destination</p>
+                              <p>{destination}</p>
                             </div>
                           </Popup>
                         </Marker>
