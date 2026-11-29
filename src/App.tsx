@@ -1384,6 +1384,44 @@ function DriverPortal({
       });
       onUpdated(updated);
       setCheckpoint('');
+
+      // Check for temperature breach and auto-reroute to nearest cold storage hub
+      const tempC = Number(temperature);
+      if (tempC > COLD_CHAIN_MAX_C && !breachAlert) {
+        const weight = selected.weightKg;
+        const rescue = findNearestRescueHub(selected.farmCoordinates[0], selected.farmCoordinates[1], weight);
+        setBreachAlert({
+          temperature: tempC,
+          location: checkpoint,
+          hub: rescue.hub,
+          distanceKm: rescue.distanceKm,
+          estimatedMinutes: rescue.estimatedMinutes,
+        });
+
+        // Auto-reroute: append EMERGENCY_RESCUE block immediately
+        try {
+          const rescued = await recordEmergencyRescue(selected, {
+            breachTemperatureC: tempC,
+            breachLocationName: checkpoint,
+            hubId: rescue.hub.id,
+            hubName: rescue.hub.name,
+            hubCity: rescue.hub.city,
+            distanceKm: rescue.distanceKm,
+            estimatedMinutes: rescue.estimatedMinutes,
+            reason: `Temperature breach at ${tempC}°C. Cold-chain ceiling is ${COLD_CHAIN_MAX_C}°C. Auto-rerouted to ${rescue.hub.name}.`,
+          });
+          onUpdated(rescued);
+          setMapCenter({ lat: rescue.hub.latitude, lng: rescue.hub.longitude });
+          setTripRoute([
+            { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
+            { lat: rescue.hub.latitude, lng: rescue.hub.longitude },
+          ]);
+          setFlash(`🚨 Cold-chain breach at ${checkpoint}: ${tempC}°C. Auto-rerouted to ${rescue.hub.name}, ${rescue.hub.city} (${rescue.distanceKm} km, ~${rescue.estimatedMinutes} min).`);
+          setBreachAlert(null);
+        } catch (err) {
+          setFlash(`⚠️ Cold-chain breach at ${checkpoint}: ${tempC}°C. Rerouting to ${rescue.hub.name}.`);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to log the reading.');
     } finally {
@@ -1486,11 +1524,11 @@ function DriverPortal({
         reason: `Temperature breach at ${breachAlert.temperature}°C. Cold-chain ceiling is ${COLD_CHAIN_MAX_C}°C.`,
       });
       onUpdated(updated);
-      // Center map on farm
-      setMapCenter({ lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] });
+      // Center map on rescue hub
+      setMapCenter({ lat: breachAlert.hub.latitude, lng: breachAlert.hub.longitude });
       setTripRoute([
         { lat: selected.farmCoordinates[0], lng: selected.farmCoordinates[1] },
-        { lat: selected.farmCoordinates[0] + 0.5, lng: selected.farmCoordinates[1] + 0.5 },
+        { lat: breachAlert.hub.latitude, lng: breachAlert.hub.longitude },
       ]);
       setFlash(`🚨 Rerouted to ${breachAlert.hub.name}, ${breachAlert.hub.city}. Distance: ${breachAlert.distanceKm} km (~${breachAlert.estimatedMinutes} min).`);
       setBreachAlert(null);
